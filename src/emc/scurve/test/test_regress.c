@@ -1388,6 +1388,55 @@ static void testRapidFeedCorner(void)
     }
 }
 
+/* the max velocity slider at 0 holds the motion, as with stock tp; it
+ * ran at full speed, though 0.001 crawled */
+static void testSliderZero(void)
+{
+    EmcPose a, b;
+    sc_move_in m;
+    sc_cycle_in in;
+    sc_cycle_out out;
+    lim l;
+    long c;
+    int done = 0;
+    double x_early = 0.0, x_held = 0.0, x_held2 = 0.0;
+    memset(&a, 0, sizeof(a));
+    b = a;
+    b.tran.x = 100;
+    setup(200, 2000, 50000, &a);
+    memset(&m, 0, sizeof(m));
+    scGeomLine(&m.geom, &a, &b);
+    m.id = 1;
+    m.canon_type = 2;
+    m.indexer_jnum = -1;
+    m.term_cond = TC_TERM_COND_STOP;
+    m.vel = 100;
+    m.ini_maxvel = 200;
+    m.vlimit_scale = 1.0;
+    CHECK(scAddMove(&m) == 0, "add move");
+    cycleIn(&in);
+    limInit(&l, 200, 2000, 50000);
+    for (c = 0; c < 100000 && !done; c++) {
+        in.vlimit = c < 300 ? 0.0 : c < 800 ? 50.0 : c < 2000 ? 0.0 : 200.0;
+        scCycle(&in, &out);
+        limStep(&l, &out.pos);
+        if (c == 299) {
+            x_early = out.pos.tran.x;
+        }
+        if (c == 1500) {
+            x_held = out.pos.tran.x;
+        }
+        if (c == 1999) {
+            x_held2 = out.pos.tran.x;
+        }
+        done = out.done && c > 2000;
+    }
+    CHECK(done && limOk(&l) && x_early == 0.0 && x_held > 0.0 && x_held2 == x_held
+            && fabs(out.pos.tran.x - 100) < 1e-9,
+            "slider at 0: X %.4f before, %.4f and %.4f held, v %.4f a %.4f j %.4f%s",
+            x_early, x_held, x_held2, l.rv, l.ra, l.rj, done ? "" : ", did not finish");
+}
+
 int main(int argc, char **argv)
 {
     int verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
@@ -1409,6 +1458,7 @@ int main(int argc, char **argv)
     testSyncAfterFeedPerRev();
     testSingleBlock();
     testRapidFeedCorner();
+    testSliderZero();
     testTapSpeedBound();
     testSyncAfterDwell();
     if (verbose || failures) {

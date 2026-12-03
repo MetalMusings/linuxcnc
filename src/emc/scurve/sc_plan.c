@@ -821,8 +821,10 @@ static double softCap(sc_run const *R, sc_cycle_in const *in)
     } else {
         f = R->F * in->feed_scale;
     }
-    if (R->vls > 0.0 && in->vlimit > 0.0) {
-        f = mn(f, in->vlimit * R->vls);
+    if (R->vls > 0.0 && R->sync != TC_SYNC_POSITION) {
+        /* the max velocity slider; at 0 the motion stands, as with stock
+         * tp. A thread follows the spindle whatever it says */
+        f = mn(f, mx(in->vlimit, 0.0) * R->vls);
     }
     return mn(mx(f / R->stretch, 0.0), R->V);
 }

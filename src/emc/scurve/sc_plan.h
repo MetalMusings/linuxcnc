@@ -68,7 +68,7 @@ typedef struct {
 typedef struct {
     double dt;
     double feed_scale;      /* net feed scale */
-    double vlimit;          /* the max velocity slider, 0 for none */
+    double vlimit;          /* the max velocity slider, for the moves it applies to */
     int pausing;
     int aborting;
     int stepping;           /* single block: stop at the end of each move */
