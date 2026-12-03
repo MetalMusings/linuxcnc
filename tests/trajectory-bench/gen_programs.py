@@ -156,6 +156,19 @@ def rapids():
     p.write()
 
 
+def feed_per_rev():
+    # 20 rev/s at 2 mm/rev: 40 mm/s, through the spindle speed feedback
+    p = Prog("feed_per_rev", 0.05)
+    p.raw("M3 S1200")
+    p.raw("G95 F2")
+    p.line(30, 0)
+    p.line(30, 30)
+    p.arc(0, 30, 15, 30, False)
+    p.line(0, 0)
+    p.raw("G94 M5")
+    p.write()
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     square()
@@ -167,6 +180,7 @@ def main():
     helix()
     exact_stop()
     rapids()
+    feed_per_rev()
 
 
 if __name__ == "__main__":

@@ -81,6 +81,10 @@ double scBlendDeviation(sc_geom const *q, sc_geom const *a, double ua,
 
 /* the speed cap of a piece with bounds b: axis velocities, and the share
  * of the axis acceleration and jerk the curvature may take */
+/* the largest feed length of the first derivative over [u0, u1], which
+ * is how much faster than the parameter speed the feed runs; 1 for lines
+ * and arcs, whose parameter is their feed length */
+double scGeomStretch(sc_geom const *g, double u0, double u1);
 double scSpeedCap(sc_axlim const *ax, sc_bounds const *b);
 /* the tangential acceleration and jerk limits of a piece at speeds up
  * to V, V no higher than its cap */

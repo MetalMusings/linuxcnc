@@ -56,6 +56,7 @@ typedef struct {
     double V;               /* speed cap */
     double F;               /* requested feed at 100 % */
     double vls;             /* max velocity slider share, 0 for none */
+    double stretch;         /* feed speed per parameter speed, at most */
     sc_bounds b;
     unsigned run;
 } sc_piece;
@@ -65,6 +66,7 @@ typedef struct {
     double S0, D;
     double V, A, J;
     double F, vls;
+    double stretch;
     int sync;
     double upr;
     int stop_in;            /* the motion stops at its start */
@@ -209,11 +211,12 @@ void scGoal(EmcPose *pos)
 
 /* ------------------------------------------------------------ adding */
 
-static double pieceCap(sc_move_in const *in, sc_bounds const *b)
+static double pieceCap(sc_move_in const *in, sc_bounds const *b, double stretch)
 {
-    double V = mn(scSpeedCap(&axl, b), in->ini_maxvel > 0.0 ? in->ini_maxvel : SC_BIG);
+    double V = mn(scSpeedCap(&axl, b),
+            in->ini_maxvel > 0.0 ? in->ini_maxvel / stretch : SC_BIG);
     if (in->sync == TC_SYNC_NONE && in->vel > 0.0) {
-        V = mn(V, in->vel * max_scale);
+        V = mn(V, in->vel * max_scale / stretch);
     }
     return V;
 }
@@ -228,11 +231,12 @@ static unsigned newPiece(unsigned mi, sc_geom const *g, double u0, double L, dou
     p->L = L;
     p->S0 = S0;
     scGeomBounds(g, u0, u0 + L, &p->b);
-    p->V = pieceCap(a, &p->b);
+    p->stretch = scGeomStretch(g, u0, u0 + L);
+    p->V = pieceCap(a, &p->b, p->stretch);
     p->F = a->vel;
     p->vls = a->vlimit_scale;
     if (b) {
-        p->V = mn(p->V, pieceCap(b, &p->b));
+        p->V = mn(p->V, pieceCap(b, &p->b, p->stretch));
         p->F = mn(p->F, b->vel);
         if (b->vlimit_scale > 0.0 && (p->vls <= 0.0 || b->vlimit_scale < p->vls)) {
             p->vls = b->vlimit_scale;
@@ -259,6 +263,7 @@ static void newRun(unsigned pi, int stop_in)
     runLimitsOf(p, R->V, &R->A, &R->J);
     R->F = p->F;
     R->vls = p->vls;
+    R->stretch = p->stretch;
     R->sync = m->in.sync;
     R->upr = m->in.uu_per_rev;
     R->stop_in = stop_in;
@@ -304,6 +309,7 @@ static int joinRun(unsigned pi)
     R->A = mn(R->A, A);
     R->J = mn(R->J, J);
     R->F = mn(R->F, p->F);
+    R->stretch = mx(R->stretch, p->stretch);
     if (p->vls > 0.0 && (R->vls <= 0.0 || p->vls < R->vls)) {
         R->vls = p->vls;
     }
@@ -566,7 +572,7 @@ static double softCap(sc_run const *R, sc_cycle_in const *in)
     if (R->vls > 0.0 && in->vlimit > 0.0) {
         f = mn(f, in->vlimit * R->vls);
     }
-    return mn(mx(f, 0.0), R->V);
+    return mn(mx(f / R->stretch, 0.0), R->V);
 }
 
 /* the speed to aim for at the end of run r: the speed allowed there, and

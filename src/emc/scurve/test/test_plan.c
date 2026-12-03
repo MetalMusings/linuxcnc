@@ -72,7 +72,7 @@ static void arc(double x, double y, double z, double cx, double cy, int cw, int 
 typedef struct {
     double time;
     double rv, ra, rj;       /* largest share of the limits */
-    double back;             /* largest step against the path direction */
+    double rf;               /* largest path speed as a share of F */
     double end_err;
     int stuck;
 } result;
@@ -95,6 +95,12 @@ static result run(char const *name, int feed, int verbose)
     double hist[4][3];
     int nh = 0;
     double scale = 1.0;
+    double constF = prog[0].F;
+    for (i = 1; i < nprog; i++) {
+        if (prog[i].F != constF) {
+            constF = 0.0;
+        }
+    }
     memset(&r, 0, sizeof(r));
     memset(&ax, 0, sizeof(ax));
     memset(&start, 0, sizeof(start));
@@ -148,6 +154,12 @@ static result run(char const *name, int feed, int verbose)
         in.pausing = feed == 3 && cyc > 400 && cyc < 900;
         scCycle(&in, &out);
         double p[3] = {out.pos.tran.x, out.pos.tran.y, out.pos.tran.z};
+        if (nh >= 1 && feed == 1 && constF > 0.0) {
+            double d = sqrt((p[0] - hist[0][0]) * (p[0] - hist[0][0])
+                    + (p[1] - hist[0][1]) * (p[1] - hist[0][1])
+                    + (p[2] - hist[0][2]) * (p[2] - hist[0][2]));
+            r.rf = fmax(r.rf, d / DT / constF);
+        }
         for (k = 3; k > 0; k--) {
             memcpy(hist[k], hist[k - 1], sizeof(hist[0]));
         }
@@ -179,13 +191,14 @@ static result run(char const *name, int feed, int verbose)
     r.end_err = fmax(fabs(out.pos.tran.x - last.tran.x),
             fmax(fabs(out.pos.tran.y - last.tran.y), fabs(out.pos.tran.z - last.tran.z)));
     if (verbose) {
-        printf("%-14s feed%d %8.3f s  v %.4f a %.4f j %.4f end %.2e%s\n", name, feed, r.time,
-                r.rv, r.ra, r.rj, r.end_err, r.stuck ? " STUCK" : "");
+        printf("%-14s feed%d %8.3f s  v %.4f a %.4f j %.4f F %.6f end %.2e%s\n", name, feed,
+                r.time, r.rv, r.ra, r.rj, r.rf, r.end_err, r.stuck ? " STUCK" : "");
     }
     CHECK(!r.stuck, "%s: did not finish", name);
     CHECK(r.rv <= 1.0 + 1e-6, "%s feed%d: v %.6f", name, feed, r.rv);
     CHECK(r.ra <= 1.0 + 1e-4, "%s feed%d: a %.6f", name, feed, r.ra);
     CHECK(r.rj <= 1.0 + 1e-3, "%s feed%d: j %.6f", name, feed, r.rj);
+    CHECK(r.rf <= 1.0 + 1e-9, "%s: feed %.6f of F", name, r.rf);
     CHECK(r.end_err < 1e-6, "%s: ends %.3e off", name, r.end_err);
     return r;
 }

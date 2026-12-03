@@ -79,6 +79,25 @@ static double feedLength(sc_vec const *d)
     return norm3(&d->v[3]);
 }
 
+double scGeomStretch(sc_geom const *g, double u0, double u1)
+{
+    double m = 1.0;
+    int k, n = 64;
+    if (g->type != SC_QUINTIC) {
+        return 1.0;
+    }
+    for (k = 0; k <= n; k++) {
+        sc_vec d;
+        scGeomEval(g, u0 + (u1 - u0) * k / n, 0, &d, 0);
+        double l = feedLength(&d);
+        if (l > m) {
+            m = l;
+        }
+    }
+    /* between the samples */
+    return 1.0 + (m - 1.0) * 1.05 + 1e-6;
+}
+
 int scGeomLine(sc_geom *g, EmcPose const *start, EmcPose const *end)
 {
     sc_vec d;
