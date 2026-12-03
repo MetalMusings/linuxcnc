@@ -270,7 +270,7 @@ static double trackArea(double v0, double a0, double vp, double vt, double A, do
     return d - vt * q.T;
 }
 
-void scPlanTrack(double v0, double a0, double e, double vt, double at, double vmin,
+static void planTrack1(double v0, double a0, double e, double vt, double at, double vmin,
         double vmax, double A, double J, sc_prof *p)
 {
     double vp, hold = 0.0;
@@ -332,4 +332,55 @@ void scPlanTrack(double v0, double a0, double e, double vt, double at, double vm
     p->a1 = at;
     p->D = s;
     p->v1 = v;
+}
+
+/* the lowest and highest speed of p over [0, T] */
+static void profSpeedRange(sc_prof const *p, double *lo, double *hi)
+{
+    double s = 0.0, v = p->v0, a = p->a0;
+    int k;
+    *lo = *hi = v;
+    for (k = 0; k < p->n; k++) {
+        double T = p->ph[k].T, j = p->ph[k].j;
+        if (j != 0.0) {
+            double tz = -a / j;
+            if (tz > 0.0 && tz < T) {
+                double vz = v + a * tz + 0.5 * j * tz * tz;
+                if (vz < *lo) {
+                    *lo = vz;
+                }
+                if (vz > *hi) {
+                    *hi = vz;
+                }
+            }
+        }
+        step(T, j, &s, &v, &a);
+        if (v < *lo) {
+            *lo = v;
+        }
+        if (v > *hi) {
+            *hi = v;
+        }
+    }
+}
+
+void scPlanTrack(double v0, double a0, double e, double vt, double at, double vmin,
+        double vmax, double A, double J, sc_prof *p)
+{
+    planTrack1(v0, a0, e, vt, at, vmin, vmax, A, J, p);
+    if (at == 0.0 || p->a1 == 0.0) {
+        return;
+    }
+    /* the bounds are the target's at the start: an accelerating target
+     * takes the motion past them by at times the time it plans for, and
+     * on past its end, where it goes on with the target. Then the target
+     * is joined as if it held its speed, and planned for again when that
+     * is done; the motion falls behind while the target accelerates. */
+    double lo, hi, eps = 1e-9 * (1.0 + fabs(vmin) + fabs(vmax));
+    profSpeedRange(p, &lo, &hi);
+    double ramp = 0.5 * at * at / J;
+    if (hi > vmax + eps || lo < vmin - eps
+            || (at > 0.0 && p->v1 + ramp > vmax) || (at < 0.0 && p->v1 - ramp < vmin)) {
+        planTrack1(v0, a0, e, vt, 0.0, vmin, vmax, A, J, p);
+    }
 }

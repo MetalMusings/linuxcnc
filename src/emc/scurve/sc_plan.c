@@ -158,6 +158,7 @@ static struct {
     int rd_n, rd_i;
     double vrev;            /* spindle speed, revolutions per second */
     double vrev_steady;     /* the same over the longer span */
+    int bound;              /* the tracking is planned again near the speed bound */
     double arev_steady;     /* and the acceleration from it */
     double arev;            /* spindle acceleration, revolutions per second squared */
     double trk_tgt0, trk_vt, trk_at; /* the target, its speed and acceleration when the
@@ -1168,7 +1169,10 @@ static void profAdvance(double t)
 static void trackPlan(sc_run const *R, double tgt, double vt, double at, double vmin)
 {
     double A = R->A, J = R->J;
-    scPlanTrack(ex.v, ex.a, tgt - ex.s, vt, at, vmin, R->V, A, J, &ex.prof);
+    /* near the speed bound the motion leaves the target's acceleration
+     * to the target and ramps its own out */
+    double ap = ex.bound ? 0.0 : at;
+    scPlanTrack(ex.v, ex.a, tgt - ex.s, vt, ap, vmin, R->V, A, J, &ex.prof);
     /* a plan whose changes of speed reach on into the next synchronized
      * runs, a blend into a taper or a curve, keeps to their limits too:
      * with the line's jerk it took a blend 3 % over the axis jerk */
@@ -1186,8 +1190,11 @@ static void trackPlan(sc_run const *R, double tgt, double vt, double at, double 
             lower = 1;
         }
     }
-    if (lower) {
-        scPlanTrack(ex.v, ex.a, tgt - ex.s, vt, at, vmin, R->V, A, J, &ex.prof);
+    /* not where the motion's acceleration is more than the lower limits
+     * could ramp out short of the speed bound: that took it past the
+     * bound, which the run's own limits keep it to */
+    if (lower && fabs(ex.a) <= A && fabs(ex.v) + 0.5 * ex.a * ex.a / J <= R->V) {
+        scPlanTrack(ex.v, ex.a, tgt - ex.s, vt, ap, vmin, R->V, A, J, &ex.prof);
     }
     ex.prof_s0 = ex.s;
     ex.prof_t = 0.0;
@@ -1200,12 +1207,26 @@ static void trackPlan(sc_run const *R, double tgt, double vt, double at, double 
 /* whether the spindle has left the course the tracking was planned for:
  * off it by the tolerance, or changing its acceleration, which would take
  * it off before long */
-static int trackOff(sc_run const *R, double tgt, double at)
+static int trackOff(sc_run const *R, double tgt, double at, double t)
 {
     double tp = ex.prof_t;
+    /* past its end the plan goes on with the target's acceleration: plan
+     * again before that takes the motion so near the speed bound that
+     * the acceleration could not be ramped out short of it */
+    int bound = 0;
+    if (ex.prof.a1 != 0.0 && tp + 2.0 * t >= ex.prof.T) {
+        double ds, v2, a2;
+        scProfEval(&ex.prof, tp + 2.0 * t, &ds, &v2, &a2, 0);
+        bound = a2 * v2 > 0.0 && fabs(v2) + 0.5 * a2 * a2 / R->J >= R->V;
+    }
+    ex.bound = bound;
+    /* a plan that left out the target's acceleration (scPlanTrack, to
+     * keep within the speed bounds) has the motion fall behind once done */
     return ex.force
         || fabs(tgt - (ex.trk_tgt0 + tp * (ex.trk_vt + 0.5 * ex.trk_at * tp))) > syncTol()
-        || fabs(at - ex.trk_at) > SC_SYNC_ATOL * R->A;
+        || fabs(at - ex.trk_at) > SC_SYNC_ATOL * R->A
+        || (tp >= ex.prof.T && ex.prof.a1 != ex.trk_at)
+        || bound;
 }
 
 /* whether the tracking would, two cycles on, leave the motion unable to
@@ -1259,7 +1280,7 @@ static int trackCycle(sc_cycle_in const *in, double t, sc_cycle_out *out)
             || fabs(ex.vrev - ex.vrev_steady) * fabs(ex.sync_upr) > SC_SYNC_ATOL * R->A * SC_RSPAN_STEADY) {
         vt = ex.vrev * ex.sync_upr;
     }
-    if (trackOff(R, tgt, 0.0)) {
+    if (trackOff(R, tgt, 0.0, t)) {
         /* a synchronized feed is a steady spindle: its acceleration is
          * left out, which keeps the motion from turning back */
         trackPlan(R, tgt, vt, 0.0, 0.0);
@@ -1340,7 +1361,7 @@ static int tapCycle(sc_cycle_in const *in, double t, sc_cycle_out *out)
                 vt = at = 0.0;
             }
         }
-        if (trackOff(R, tgt, at)) {
+        if (trackOff(R, tgt, at, t)) {
             trackPlan(R, tgt, vt, at, -R->V);
         }
     }

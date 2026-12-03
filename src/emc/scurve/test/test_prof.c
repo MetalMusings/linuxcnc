@@ -125,10 +125,13 @@ static void testReachDown(void)
     }
 }
 
-/* the tracking profile ends on the target, at its speed, within the limits */
+/* the tracking profile ends on the target, at its speed, within the
+ * limits. An accelerating target it joins with its acceleration only
+ * where that keeps within the speed bounds, up to the end and ramping
+ * the acceleration out after; else as if the target held its speed */
 static void testTrack(void)
 {
-    int k, n;
+    int k, n, kept = 0, left = 0;
     for (k = 0; k < 20000; k++) {
         double A = urand(10, 5000), J = urand(100, 1e6);
         double V = urand(1, 300);
@@ -141,11 +144,23 @@ static void testTrack(void)
         scPlanTrack(v0, a0, e, vt, at, vmin, V, A, J, &p);
         double s, v, a, j;
         scProfEval(&p, p.T, &s, &v, &a, 0);
-        double T = p.T;
-        double want = e + T * (vt + 0.5 * at * T);
-        CHECK(fabs(v - (vt + at * T)) < 1e-6 * (1 + fabs(vt) + fabs(at) * T),
-                "track ends at %g want %g", v, vt + at * T);
-        CHECK(fabs(a - at) < 1e-6 * A, "track end a %g want %g", a, at);
+        double T = p.T, ta = p.a1;
+        if (at != 0.0) {
+            CHECK(ta == at || ta == 0.0, "track goes on with a %g, target %g", ta, at);
+            if (ta == at) {
+                kept++;
+                double r = 0.5 * at * at / J;
+                CHECK(at > 0 ? v + r <= V * (1 + 1e-9) + 1e-9 : v - r >= vmin * (1 + 1e-9) - 1e-9,
+                        "track with the target's a %g ends at %g, past the bounds %g..%g", at, v,
+                        vmin, V);
+            } else {
+                left++;
+            }
+        }
+        double want = e + T * (vt + 0.5 * ta * T);
+        CHECK(fabs(v - (vt + ta * T)) < 1e-6 * (1 + fabs(vt) + fabs(ta) * T),
+                "track ends at %g want %g", v, vt + ta * T);
+        CHECK(fabs(a - ta) < 1e-6 * A, "track end a %g want %g", a, ta);
         CHECK(fabs(s - want) < 1e-6 * (1 + fabs(e) + fabs(want)), "track ends %g off the target",
                 s - want);
         double vz = v0 + 0.5 * a0 * fabs(a0) / J;
@@ -153,13 +168,13 @@ static void testTrack(void)
             scProfEval(&p, p.T * n / 500, &s, &v, &a, &j);
             CHECK(fabs(a) <= A * (1 + 1e-9) + 1e-9, "track |a| %g > %g", a, A);
             CHECK(fabs(j) <= J * (1 + 1e-9), "track |j| %g > %g", j, J);
-            if (at == 0.0) {
-                CHECK(v <= fmax(V, fmax(v0, vz)) * (1 + 1e-9) + 1e-9, "track v %g > %g", v, V);
-                CHECK(v >= fmin(vmin, fmin(v0, vz)) * (1 + 1e-9) - 1e-9, "track v %g < %g", v,
-                        vmin);
-            }
+            CHECK(v <= fmax(V, fmax(v0, vz)) * (1 + 1e-9) + 1e-9, "track v %g > %g (at %g)", v, V, at);
+            CHECK(v >= fmin(vmin, fmin(v0, vz)) * (1 + 1e-9) - 1e-9, "track v %g < %g (at %g)", v,
+                    vmin, at);
         }
     }
+    CHECK(kept > 1000 && left > 1000, "track kept the target's acceleration %d times, left it out %d",
+            kept, left);
 }
 
 int main(void)

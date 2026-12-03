@@ -14,6 +14,7 @@
  * 10 a thread follows a spindle with ripple in its speed without chasing
  *    it, and one that slows down mid-thread without falling behind
  * 11 a thread blended into a taper keeps the taper's limits in the blend
+ * 12 a rigid tap behind an accelerating spindle keeps to the speed bound
  */
 #include <math.h>
 #include <stdio.h>
@@ -748,6 +749,70 @@ static void testThreadIntoTaper(void)
     }
 }
 
+/* a G33.1 Z-5..-25 behind a spindle of rps counted counts a revolution,
+ * that goes to rps2 at rate from Z-8 on the way in */
+static void tapBound(double V, double rps, double rps2, double rate, double pitch, double counts,
+        const char *what)
+{
+    EmcPose top, bot;
+    sc_move_in m;
+    sc_cycle_in in;
+    sc_cycle_out out;
+    lim l;
+    long c;
+    int done = 0, sped = 0;
+    memset(&top, 0, sizeof(top));
+    top.tran.z = -5;
+    bot = top;
+    bot.tran.z = -25;
+    memset(&sp, 0, sizeof(sp));
+    sp.cmd = sp.speed = rps;
+    sp.rate = rate;
+    sp.at_rev = 1;
+    sp.counts = counts;
+    setup(V, 2000, 50000, &top);
+    memset(&m, 0, sizeof(m));
+    scGeomLine(&m.geom, &top, &bot);
+    m.id = 1;
+    m.indexer_jnum = -1;
+    m.term_cond = TC_TERM_COND_PARABOLIC;
+    m.ini_maxvel = V;
+    m.sync = TC_SYNC_POSITION;
+    m.uu_per_rev = pitch;
+    m.atspeed = 1;
+    m.kind = SC_MOVE_TAP;
+    m.tap_scale = 1;
+    CHECK(scAddMove(&m) == 0, "add tap");
+    spindleIn(&in);
+    limInit(&l, V, 2000, 50000);
+    memset(&out, 0, sizeof(out));
+    for (c = 0; c < 400000 && !done; c++) {
+        if (!sped && out.pos.tran.z < -8) {
+            sp.cmd = sp.cmd > 0 ? rps2 : -rps2;
+            sped = 1;
+        }
+        spStep();
+        scCycle(&in, &out);
+        limStep(&l, &out.pos);
+        done = out.done && c > 10;
+    }
+    CHECK(done && limOk(&l), "tap behind %s: v %.4f a %.4f j %.4f%s", what, l.rv, l.ra, l.rj,
+            done ? "" : ", did not finish");
+}
+
+/* 12: a rigid tap follows the spindle's acceleration, seen from the
+ * spindle; the speed bound was set at the speed the spindle had when the
+ * tracking was planned, and past its end the motion went on with the
+ * spindle's acceleration (sync fuzz seed 30703, 1.24 times the speed;
+ * at 60 mm/s 10 % of the seeds). Now the motion falls behind a spindle
+ * that would take it past the bound and ramps its acceleration out */
+static void testTapSpeedBound(void)
+{
+    tapBound(200, 24, 58, 80, 2.74, 0, "a spindle speeding up to 159 mm/s");
+    tapBound(60, 24.8, 24.8, 105, 2.99, 4096, "a spindle reversing at 74 mm/s, over 60");
+    tapBound(60, 17.5, 25, 96, 1.85, 4096, "a counted spindle speeding up to near 60 mm/s");
+}
+
 int main(int argc, char **argv)
 {
     int verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
@@ -762,6 +827,7 @@ int main(int argc, char **argv)
     testReversal();
     testThreadRipple();
     testThreadIntoTaper();
+    testTapSpeedBound();
     if (verbose || failures) {
         printf("%s: %d failures\n", failures ? "FAIL" : "ok", failures);
     } else {
