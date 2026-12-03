@@ -13,6 +13,7 @@
  *  9 a line back over itself keeps its blends within the tolerance
  * 10 a thread follows a spindle with ripple in its speed without chasing
  *    it, and one that slows down mid-thread without falling behind
+ * 11 a thread blended into a taper keeps the taper's limits in the blend
  */
 #include <math.h>
 #include <stdio.h>
@@ -664,6 +665,89 @@ static void testThreadRipple(void)
             "v %.4f a %.4f j %.4f", e * 1e3, l.rv, l.ra, l.rj);
 }
 
+/* 11: G33 Z-5..-25 blended into a synchronized taper to X2 Z-30: the
+ * tracking planned in the line with the line's jerk took the blend, whose
+ * jerk the curvature lowers, up to 3 % over the axis jerk (sync fuzz
+ * seeds 129, 1721, 2255, 3 of 3000). The first case at its own start
+ * position is seed 2255, 1.031 so */
+static void testThreadIntoTaper(void)
+{
+    static const double cs[][4] = {
+        /* rev/s, pitch, encoder counts, spindle position at the start */
+        {12.471264063134447, 0.6801500772964908, 400, 0.35964007226733496},
+        {3.3302786957147896, 2.4765248054063527, 400, 0.23029290429795762},
+    };
+    unsigned k;
+    int ph;
+    for (k = 0; k < sizeof(cs) / sizeof(cs[0]); k++) {
+        for (ph = 0; ph < 8; ph++) {
+            EmcPose p0, top, bot, bot2, out3;
+            sc_move_in m;
+            sc_cycle_in in;
+            sc_cycle_out out;
+            lim l;
+            long c;
+            int done = 0;
+            memset(&p0, 0, sizeof(p0));
+            p0.tran.z = 10;
+            top = bot = bot2 = out3 = p0;
+            top.tran.z = -5;
+            bot.tran.z = -25;
+            bot2.tran.x = 2;
+            bot2.tran.z = -30;
+            out3.tran.x = 10;
+            out3.tran.z = -5;
+            memset(&sp, 0, sizeof(sp));
+            sp.cmd = sp.speed = cs[k][0];
+            sp.rate = 1e9;
+            sp.at_rev = 1;
+            sp.counts = cs[k][2];
+            sp.pos = fmod(cs[k][3] + ph / 8.0, 1.0);
+            sp.delay = 2;
+            setup(200, 2000, 50000, &p0);
+            memset(&m, 0, sizeof(m));
+            scGeomLine(&m.geom, &p0, &top);
+            m.id = 1;
+            m.canon_type = 2;
+            m.indexer_jnum = -1;
+            m.term_cond = TC_TERM_COND_PARABOLIC;
+            m.tolerance = 0.01;
+            m.vel = 100;
+            m.ini_maxvel = 200;
+            CHECK(scAddMove(&m) == 0, "add approach");
+            scGeomLine(&m.geom, &top, &bot);
+            m.id = 2;
+            m.vel = 0;
+            m.sync = TC_SYNC_POSITION;
+            m.uu_per_rev = cs[k][1];
+            m.atspeed = 1;
+            CHECK(scAddMove(&m) == 0, "add thread");
+            scGeomLine(&m.geom, &bot, &bot2);
+            m.id = 3;
+            m.atspeed = 0;
+            CHECK(scAddMove(&m) == 0, "add taper");
+            scGeomLine(&m.geom, &bot2, &out3);
+            m.id = 4;
+            m.vel = 100;
+            m.sync = TC_SYNC_NONE;
+            m.uu_per_rev = 0;
+            CHECK(scAddMove(&m) == 0, "add retract");
+            spindleIn(&in);
+            limInit(&l, 200, 2000, 50000);
+            for (c = 0; c < 100000 && !done; c++) {
+                spStep();
+                scCycle(&in, &out);
+                limStep(&l, &out.pos);
+                done = out.done && c > 10;
+            }
+            CHECK(done && limOk(&l), "thread into a taper (%g rev/s, pitch %g, %g counts, from %g rev): "
+                    "v %.4f a %.4f j %.4f%s", cs[k][0], cs[k][1], cs[k][2], fmod(cs[k][3] + ph / 8.0, 1.0),
+                    l.rv, l.ra, l.rj,
+                    done ? "" : ", did not finish");
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     int verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
@@ -677,6 +761,7 @@ int main(int argc, char **argv)
     testHelixBlendTime();
     testReversal();
     testThreadRipple();
+    testThreadIntoTaper();
     if (verbose || failures) {
         printf("%s: %d failures\n", failures ? "FAIL" : "ok", failures);
     } else {

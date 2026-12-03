@@ -1167,7 +1167,28 @@ static void profAdvance(double t)
 /* plan to join the spindle target tgt moving at vt */
 static void trackPlan(sc_run const *R, double tgt, double vt, double at, double vmin)
 {
-    scPlanTrack(ex.v, ex.a, tgt - ex.s, vt, at, vmin, R->V, R->A, R->J, &ex.prof);
+    double A = R->A, J = R->J;
+    scPlanTrack(ex.v, ex.a, tgt - ex.s, vt, at, vmin, R->V, A, J, &ex.prof);
+    /* a plan whose changes of speed reach on into the next synchronized
+     * runs, a blend into a taper or a curve, keeps to their limits too:
+     * with the line's jerk it took a blend 3 % over the axis jerk */
+    unsigned r = ex.run;
+    double s_end = ex.s + mx(0.0, ex.prof.D);
+    int lower = 0;
+    while (r + 1 != r_tail && s_end > runEnd(RN(r))) {
+        r++;
+        if (RN(r)->sync != TC_SYNC_POSITION) {
+            break;
+        }
+        if (RN(r)->A < A || RN(r)->J < J) {
+            A = mn(A, RN(r)->A);
+            J = mn(J, RN(r)->J);
+            lower = 1;
+        }
+    }
+    if (lower) {
+        scPlanTrack(ex.v, ex.a, tgt - ex.s, vt, at, vmin, R->V, A, J, &ex.prof);
+    }
     ex.prof_s0 = ex.s;
     ex.prof_t = 0.0;
     ex.trk_tgt0 = tgt;
