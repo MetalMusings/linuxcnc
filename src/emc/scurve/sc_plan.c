@@ -1263,7 +1263,9 @@ static void overrunCheck(sc_run const *R, double vt, double t, sc_cycle_out *out
             ex.over_done = 1;
         }
     } else {
-        ex.over_t = 0.0;
+        /* run down rather than reset: a coarse encoder at a low speed
+         * gives a speed that dips under the bound now and then */
+        ex.over_t = mx(0.0, ex.over_t - t);
     }
 }
 

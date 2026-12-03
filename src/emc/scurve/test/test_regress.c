@@ -844,6 +844,75 @@ static void testThreadCatchUp(void)
     }
 }
 
+/* a thread too fast for the axis is reported; with a coarse encoder at a
+ * low speed the speed measured dips under the bound now and then, which
+ * reset the time over it, and nothing was reported. Nor is a thread just
+ * within the bound reported. */
+static void testOverrun(void)
+{
+    static const double cs[][3] = {
+        /* rev/s, share of the axis speed, encoder counts */
+        {1.9, 1.11, 400},
+        {12.0, 1.11, 4096},
+        {1.9, 0.95, 400},
+        {12.0, 0.95, 4096},
+    };
+    unsigned k;
+    for (k = 0; k < sizeof(cs) / sizeof(cs[0]); k++) {
+        EmcPose top, bot, back;
+        sc_move_in m;
+        sc_cycle_in in;
+        sc_cycle_out out;
+        lim l;
+        long c;
+        int done = 0, reported = 0;
+        double pitch = 200 * cs[k][1] / cs[k][0];
+        memset(&top, 0, sizeof(top));
+        top.tran.z = -5;
+        bot = back = top;
+        bot.tran.z = -150;
+        back.tran.x = 10;
+        memset(&sp, 0, sizeof(sp));
+        sp.cmd = sp.speed = cs[k][0];
+        sp.rate = 1e9;
+        sp.at_rev = 1;
+        sp.counts = cs[k][2];
+        sp.pos = 0.3;
+        setup(200, 2000, 50000, &top);
+        memset(&m, 0, sizeof(m));
+        scGeomLine(&m.geom, &top, &bot);
+        m.id = 1;
+        m.canon_type = 2;
+        m.indexer_jnum = -1;
+        m.term_cond = TC_TERM_COND_PARABOLIC;
+        m.tolerance = 0.01;
+        m.ini_maxvel = 200;
+        m.sync = TC_SYNC_POSITION;
+        m.uu_per_rev = pitch;
+        m.atspeed = 1;
+        CHECK(scAddMove(&m) == 0, "add thread");
+        scGeomLine(&m.geom, &bot, &back);
+        m.id = 2;
+        m.vel = 100;
+        m.sync = TC_SYNC_NONE;
+        m.uu_per_rev = 0;
+        m.atspeed = 0;
+        CHECK(scAddMove(&m) == 0, "add retract");
+        spindleIn(&in);
+        limInit(&l, 200, 2000, 50000);
+        for (c = 0; c < 100000 && !done; c++) {
+            spStep();
+            scCycle(&in, &out);
+            limStep(&l, &out.pos);
+            reported |= out.sync_overrun != 0;
+            done = out.done && c > 10;
+        }
+        CHECK(done && limOk(&l) && reported == (cs[k][1] > 1.0),
+                "thread at %g of the axis speed (%g rev/s, %g counts): overrun %sreported%s",
+                cs[k][1], cs[k][0], cs[k][2], reported ? "" : "not ", done ? "" : ", did not finish");
+    }
+}
+
 /* a G33.1 Z-5..-25 behind a spindle of rps counted counts a revolution,
  * that goes to rps2 at rate from Z-8 on the way in */
 static void tapBound(double V, double rps, double rps2, double rate, double pitch, double counts,
@@ -1008,6 +1077,7 @@ int main(int argc, char **argv)
     testThreadRipple();
     testThreadIntoTaper();
     testThreadCatchUp();
+    testOverrun();
     testTapSpeedBound();
     testSyncAfterDwell();
     if (verbose || failures) {
