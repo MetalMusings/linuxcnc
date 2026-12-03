@@ -69,6 +69,7 @@ static void(  *_SetRotaryUnlock)(int,int);
 static int (  *_GetRotaryIsUnlocked)(int);
 static double(*_axis_get_vel_limit)(int);
 static double(*_axis_get_acc_limit)(int);
+static double(*_axis_get_jerk_limit)(int);
 
 void tpMotFunctions(void(  *pDioWrite)(int,char)
                    ,void(  *pAioWrite)(int,double)
@@ -76,6 +77,7 @@ void tpMotFunctions(void(  *pDioWrite)(int,char)
                    ,int (  *pGetRotaryIsUnlocked)(int)
                    ,double(*paxis_get_vel_limit)(int)
                    ,double(*paxis_get_acc_limit)(int)
+                   ,double(*paxis_get_jerk_limit)(int)
                    )
 {
     _DioWrite            = pDioWrite;
@@ -84,6 +86,7 @@ void tpMotFunctions(void(  *pDioWrite)(int,char)
     _GetRotaryIsUnlocked = pGetRotaryIsUnlocked;
     _axis_get_vel_limit  = paxis_get_vel_limit;
     _axis_get_acc_limit  = paxis_get_acc_limit;
+    _axis_get_jerk_limit = paxis_get_jerk_limit;
 }
 
 void tpMotData(emcmot_status_t *pstatus
