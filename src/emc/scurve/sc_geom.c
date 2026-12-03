@@ -14,6 +14,7 @@
 #include <math.h>
 #endif
 #include "sc_geom.h"
+#include "sc_cbrt.h"
 
 #define SC_TINY 1e-12
 #define SC_BIG 1e30
@@ -647,7 +648,7 @@ double scSpeedCap(sc_axlim const *ax, sc_bounds const *b)
             V = mn(V, sqrt(SC_CURVE_ACC * ax->acc[i] / b->G1.v[i]));
         }
         if (ax->jerk[i] > 0.0 && b->G2.v[i] > SC_TINY) {
-            V = mn(V, cbrt(SC_CURVE_JERK * ax->jerk[i] / b->G2.v[i]));
+            V = mn(V, scCbrt(SC_CURVE_JERK * ax->jerk[i] / b->G2.v[i]));
         }
     }
     return V;

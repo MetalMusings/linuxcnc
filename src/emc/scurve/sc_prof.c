@@ -11,6 +11,7 @@
 #include <math.h>
 #endif
 #include "sc_prof.h"
+#include "sc_cbrt.h"
 
 #define SC_BISECT 60
 
@@ -138,7 +139,7 @@ double scReachUp(double vb, double D, double A, double J)
      * whose one real root is Cardano's, written without the cancellation */
     double q = D / J, p3 = 2.0 * vb / (3.0 * J);
     double disc = sqrt(0.25 * q * q + p3 * p3 * p3);
-    double ca = cbrt(disc + 0.5 * q);
+    double ca = scCbrt(disc + 0.5 * q);
     double cb = p3 / ca;
     double y = q / (ca * ca + p3 + cb * cb);
     double dv = J * y * y;
