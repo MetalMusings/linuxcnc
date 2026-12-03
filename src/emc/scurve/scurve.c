@@ -342,7 +342,6 @@ int tpAddLine(TP_STRUCT * const tp, EmcPose end, int canon_motion_type,
         char atspeed, int indexrotary, struct state_tag_t tag)
 {
     static sc_move_in m;
-    (void)acc;
     (void)ini_maxjerk;
     if (!tp || tp->aborting) {
         return TP_ERR_FAIL;
@@ -351,6 +350,10 @@ int tpAddLine(TP_STRUCT * const tp, EmcPose end, int canon_motion_type,
     if (scGeomLine(&m.geom, &tp->goalPos, &end) != 0) {
         return TP_ERR_ZERO_LENGTH;
     }
+    /* the acceleration canon allows along it: lower than the axes give
+     * where a joint of a kinematics that is not the identity would go over
+     * its own limit */
+    m.acc = acc;
     return queueMove(tp, &m, end, canon_motion_type, vel, ini_maxvel, vlimit_scale, enables,
             atspeed, indexrotary, tag);
 }
@@ -362,7 +365,6 @@ int tpAddCircle(TP_STRUCT * const tp, EmcPose end, PmCartesian center,
         char atspeed, struct state_tag_t tag)
 {
     static sc_move_in m;
-    (void)acc;
     (void)ini_maxjerk;
     if (!tp || tp->aborting) {
         return TP_ERR_FAIL;
@@ -371,6 +373,10 @@ int tpAddCircle(TP_STRUCT * const tp, EmcPose end, PmCartesian center,
     if (scGeomArc(&m.geom, &tp->goalPos, &end, &center, &normal, turn) != 0) {
         return TP_ERR_ZERO_LENGTH;
     }
+    /* the acceleration canon allows along it: lower than the axes give
+     * where a joint of a kinematics that is not the identity would go over
+     * its own limit */
+    m.acc = acc;
     return queueMove(tp, &m, end, canon_motion_type, vel, ini_maxvel, vlimit_scale, enables,
             atspeed, -1, tag);
 }
@@ -387,7 +393,6 @@ int tpAddRigidTap(TP_STRUCT * const tp, EmcPose end, double vel, double ini_maxv
 {
     static sc_move_in m;
     EmcPose bottom;
-    (void)acc;
     (void)ini_maxjerk;
     if (!tp || tp->aborting) {
         return TP_ERR_FAIL;
@@ -408,6 +413,10 @@ int tpAddRigidTap(TP_STRUCT * const tp, EmcPose end, double vel, double ini_maxv
     }
     m.kind = SC_MOVE_TAP;
     m.tap_scale = scale;
+    /* the acceleration canon allows along it: lower than the axes give
+     * where a joint of a kinematics that is not the identity would go over
+     * its own limit */
+    m.acc = acc;
     return queueMove(tp, &m, tp->goalPos, 0, vel, ini_maxvel, 0.0, enables, 1, -1, tag);
 }
 
@@ -608,7 +617,7 @@ int tpRunCycle(TP_STRUCT * const tp, long period)
          * joints put it, which motion worked out last cycle */
         tp->currentPos = emcmotStatus->carte_pos_cmd;
         scReset(&tp->currentPos);
-        tp->queue_end_joints_valid = 0;
+            tp->queue_end_joints_valid = 0;
     }
     tp->depth = out.depth;
     tp->activeDepth = out.active_depth;

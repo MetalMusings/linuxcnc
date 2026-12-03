@@ -51,6 +51,7 @@ typedef struct {
     double tolerance;
     double vel;             /* requested feed */
     double ini_maxvel;      /* highest feed the machine allows for it */
+    double acc;             /* highest acceleration along it canon allows, 0 for none */
     double vlimit_scale;    /* share of the max velocity slider, 0 for none */
     int sync;               /* TC_SYNC_NONE, _VELOCITY or _POSITION */
     double uu_per_rev;

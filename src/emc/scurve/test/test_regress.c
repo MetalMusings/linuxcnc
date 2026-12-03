@@ -913,6 +913,61 @@ static void testOverrun(void)
     }
 }
 
+/* canon lowers a move's acceleration to what the joints of a kinematics
+ * that is not the identity can follow: a square of lines X/Y 40, the
+ * second and third side capped, blended into each other. Their axis
+ * acceleration has to stay within the cap, with the jerk lowered as much;
+ * it ran at the axis limits, and a 5axiskins swing tripped a following
+ * error (tests/kins-limits/swing). */
+static void testAccCap(void)
+{
+    EmcPose p[5];
+    sc_move_in m;
+    sc_cycle_in in;
+    sc_cycle_out out;
+    lim l, lc;
+    long c;
+    int k, done = 0;
+    static const double cap[4] = {0.0, 400.0, 400.0, 0.0};
+    memset(p, 0, sizeof(p));
+    p[1].tran.x = 40;
+    p[2].tran.x = 40;
+    p[2].tran.y = 40;
+    p[3].tran.y = 40;
+    setup(200, 2000, 50000, &p[0]);
+    memset(&m, 0, sizeof(m));
+    m.canon_type = 2;
+    m.indexer_jnum = -1;
+    m.term_cond = TC_TERM_COND_PARABOLIC;
+    m.tolerance = 0.05;
+    m.vel = 150;
+    m.ini_maxvel = 200;
+    for (k = 0; k < 4; k++) {
+        scGeomLine(&m.geom, &p[k], &p[(k + 1) % 4]);
+        m.id = k + 1;
+        m.acc = cap[k];
+        CHECK(scAddMove(&m) == 0, "add side %d", k + 1);
+    }
+    cycleIn(&in);
+    limInit(&l, 200, 2000, 50000);
+    limInit(&lc, 200, 400, 50000 * 400.0 / 2000.0);
+    for (c = 0; c < 100000 && !done; c++) {
+        scCycle(&in, &out);
+        limStep(&l, &out.pos);
+        /* well inside the capped sides, away from the blends into them */
+        if ((out.id == 2 && out.pos.tran.y > 5 && out.pos.tran.y < 35)
+                || (out.id == 3 && out.pos.tran.x > 5 && out.pos.tran.x < 35)) {
+            limStep(&lc, &out.pos);
+        } else {
+            lc.n = 0;   /* a new history, the maxima kept */
+        }
+        done = out.done && c > 10;
+    }
+    CHECK(done && limOk(&l) && lc.ra <= 1.0 + 1e-4 && lc.rj <= 1.0 + 1e-3,
+            "acceleration capped by canon: a %.4f j %.4f of the cap, overall a %.4f j %.4f%s",
+            lc.ra, lc.rj, l.ra, l.rj, done ? "" : ", did not finish");
+}
+
 /* a G33.1 Z-5..-25 behind a spindle of rps counted counts a revolution,
  * that goes to rps2 at rate from Z-8 on the way in */
 static void tapBound(double V, double rps, double rps2, double rate, double pitch, double counts,
@@ -1078,6 +1133,7 @@ int main(int argc, char **argv)
     testThreadIntoTaper();
     testThreadCatchUp();
     testOverrun();
+    testAccCap();
     testTapSpeedBound();
     testSyncAfterDwell();
     if (verbose || failures) {

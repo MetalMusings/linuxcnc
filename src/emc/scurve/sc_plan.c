@@ -80,6 +80,7 @@ typedef struct {
     double F;               /* requested feed at 100 % */
     double vls;             /* max velocity slider share, 0 for none */
     double stretch;         /* feed speed per parameter speed, at most */
+    double acap;            /* acceleration cap from canon, 0 for none */
     sc_bounds b;
     unsigned run;
 } sc_piece;
@@ -323,6 +324,7 @@ static unsigned newPiece(unsigned mi, sc_geom const *g, double u0, double L, dou
     p->V = pieceCap(a, &p->b, p->stretch);
     p->F = a->vel;
     p->vls = a->vlimit_scale;
+    p->acap = a->acc > 0.0 ? a->acc / p->stretch : 0.0;
     if (a->kind == SC_MOVE_JOINT) {
         /* the joint limits along the joint space length, from motion */
         p->stretch = 1.0;
@@ -334,6 +336,9 @@ static unsigned newPiece(unsigned mi, sc_geom const *g, double u0, double L, dou
     if (b) {
         p->V = mn(p->V, pieceCap(b, &p->b, p->stretch));
         p->F = mn(p->F, b->vel);
+        if (b->acc > 0.0 && (p->acap <= 0.0 || b->acc / p->stretch < p->acap)) {
+            p->acap = b->acc / p->stretch;
+        }
         if (b->vlimit_scale > 0.0 && (p->vls <= 0.0 || b->vlimit_scale < p->vls)) {
             p->vls = b->vlimit_scale;
         }
@@ -350,6 +355,12 @@ static void runLimitsOf(sc_piece const *p, double V, double *A, double *J)
         return;
     }
     scTangentLimits(&axl, &p->b, V, A, J);
+    if (p->acap > 0.0 && *A > p->acap) {
+        /* canon's cap for the joints of the kinematics: the jerk comes
+         * down with it, which keeps the profile's shape */
+        *J *= p->acap / *A;
+        *A = p->acap;
+    }
 }
 
 static void newRun(unsigned pi, int stop_in)
