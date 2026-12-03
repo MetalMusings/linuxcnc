@@ -551,6 +551,39 @@ static void testHelixBlendTime(void)
     CHECK(t1000 < 3.0 * t10 + 50.0, "helix blend: %.0f us after 1000 turns, %.0f us after 10", t1000, t10);
 }
 
+/* 9: a line straight back over itself (long_line): the blend must reach
+ * the far end within the tolerance, not turn short of it on the line */
+static void testReversal(void)
+{
+    double tol;
+    for (tol = 0.05; tol < 2.0; tol *= 4.0) {
+        EmcPose p;
+        sc_cycle_in in;
+        sc_cycle_out out;
+        lim l;
+        int c;
+        double xmax = 0.0;
+        memset(&p, 0, sizeof(p));
+        setup(400, 1500, 100000, &p);
+        line(&p, 400, 0, 0, 1, 200, tol);
+        line(&p, 0, 0, 0, 2, 200, tol);
+        line(&p, 0, 0.001, 0, 3, 200, tol);
+        cycleIn(&in);
+        limInit(&l, 400, 1500, 100000);
+        for (c = 0; c < 20000; c++) {
+            scCycle(&in, &out);
+            limStep(&l, &out.pos);
+            xmax = fmax(xmax, out.pos.tran.x);
+            if (c > 10 && !scIsMoving() && out.v == 0.0) {
+                break;
+            }
+        }
+        CHECK(xmax >= 400.0 - tol, "reversal with tolerance %g turns at x %.4f", tol, xmax);
+        CHECK(limOk(&l), "reversal over the limits: v %.4f a %.4f j %.4f", l.rv, l.ra, l.rj);
+        CHECK(fabs(out.pos.tran.x) < 1e-9, "reversal ends at x %.6f", out.pos.tran.x);
+    }
+}
+
 int main(int argc, char **argv)
 {
     int verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
@@ -562,6 +595,7 @@ int main(int argc, char **argv)
     testPauseIndexWait();
     testFastSpindleTap();
     testHelixBlendTime();
+    testReversal();
     if (verbose || failures) {
         printf("%s: %d failures\n", failures ? "FAIL" : "ok", failures);
     } else {

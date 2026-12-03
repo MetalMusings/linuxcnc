@@ -376,6 +376,8 @@ static double segDist2(double const *p, double const *a, double const *b, int ba
 
 #define SC_DEV_SAMPLES 16
 #define SC_DEV_PATH 24
+/* steps of the search for the point of a blend nearest its corner */
+#define SC_DEV_GOLDEN 16
 
 /* a leg of the corner a blend replaces, for distances to it: a segment,
  * an arc or helix measured exactly, or (arcs whose radius changes much
@@ -579,12 +581,57 @@ double scBlendDeviation(sc_geom const *q, sc_geom const *a, double ua,
     double worst = 0.0;
     legInit(&la, a, ua, a->L, base);
     legInit(&lb, b, 0.0, ub, base);
-    for (k = 1; k < SC_DEV_SAMPLES; k++) {
+    /* both ways: the blend must stay near the legs, and the corner it
+     * cuts must stay near the blend; a reversal blend lies on its legs
+     * all the way but can turn far short of the corner. The corner's
+     * nearest sample is refined by a golden section search around it */
+    sc_vec c;
+    double near = SC_BIG;
+    int kn = 0;
+    scGeomEval(a, a->L, &c, 0, 0);
+    for (k = 0; k <= SC_DEV_SAMPLES; k++) {
         sc_vec p;
         scGeomEval(q, q->L * k / SC_DEV_SAMPLES, &p, 0, 0);
-        double d2 = mn(legDist2(&la, p.v, base), legDist2(&lb, p.v, base));
-        worst = mx(worst, d2);
+        if (k > 0 && k < SC_DEV_SAMPLES) {
+            double d2 = mn(legDist2(&la, p.v, base), legDist2(&lb, p.v, base));
+            worst = mx(worst, d2);
+        }
+        double dc = ptDist2(c.v, p.v, base);
+        if (dc < near) {
+            near = dc;
+            kn = k;
+        }
     }
+    {
+        const double g = 0.5 * (sqrt(5.0) - 1.0);
+        double lo = q->L * mx(0, kn - 1) / SC_DEV_SAMPLES;
+        double hi = q->L * mn(SC_DEV_SAMPLES, kn + 1) / SC_DEV_SAMPLES;
+        double x1 = hi - g * (hi - lo), x2 = lo + g * (hi - lo), f1, f2;
+        sc_vec p;
+        scGeomEval(q, x1, &p, 0, 0);
+        f1 = ptDist2(c.v, p.v, base);
+        scGeomEval(q, x2, &p, 0, 0);
+        f2 = ptDist2(c.v, p.v, base);
+        for (k = 0; k < SC_DEV_GOLDEN; k++) {
+            if (f1 < f2) {
+                hi = x2;
+                x2 = x1;
+                f2 = f1;
+                x1 = hi - g * (hi - lo);
+                scGeomEval(q, x1, &p, 0, 0);
+                f1 = ptDist2(c.v, p.v, base);
+            } else {
+                lo = x1;
+                x1 = x2;
+                f1 = f2;
+                x2 = lo + g * (hi - lo);
+                scGeomEval(q, x2, &p, 0, 0);
+                f2 = ptDist2(c.v, p.v, base);
+            }
+        }
+        near = mn(near, mn(f1, f2));
+    }
+    worst = mx(worst, near);
     return sqrt(worst);
 }
 

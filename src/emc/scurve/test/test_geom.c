@@ -1,6 +1,7 @@
 /* Tests of the blend deviation: the deviation of random corner blends
  * between lines, planar arcs, helices and spirals in any orientation
- * against a brute force distance to densely sampled legs. */
+ * against a brute force distance to densely sampled legs, and from the
+ * corner to the densely sampled blend. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -86,8 +87,6 @@ static int randomMove(sc_geom *g, EmcPose const *start, EmcPose *end, int kind)
 
 #define DENSE 4000
 
-#define DENSE 4000
-
 static double brute(sc_geom const *q, sc_geom const *a, double ua, sc_geom const *b, double ub)
 {
     static sc_vec pts[2 * DENSE + 2];
@@ -112,6 +111,21 @@ static double brute(sc_geom const *q, sc_geom const *a, double ua, sc_geom const
         }
         if (best > worst) {
             worst = best;
+        }
+    }
+    /* and the other way: the corner to the densely sampled blend */
+    {
+        sc_vec c;
+        double near = 1e30;
+        scGeomEval(a, a->L, &c, 0, 0);
+        for (k = 0; k <= DENSE; k++) {
+            sc_vec p;
+            scGeomEval(q, q->L * k / DENSE, &p, 0, 0);
+            double dx = p.v[0] - c.v[0], dy = p.v[1] - c.v[1], dz = p.v[2] - c.v[2];
+            near = fmin(near, dx * dx + dy * dy + dz * dz);
+        }
+        if (near > worst) {
+            worst = near;
         }
     }
     return sqrt(worst);

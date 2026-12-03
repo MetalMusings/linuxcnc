@@ -50,6 +50,23 @@ def path_deviation(pos, ref):
     return worst, worst_at
 
 
+def path_reach(pos, ref):
+    """Largest distance from a point of the programmed polyline to the
+    path the samples trace: the other half of the deviation, which
+    catches a blend that turns short of a corner. Every sampled segment
+    is searched, since a path may pass the same place more than once."""
+    a = pos[:-1]
+    ab = pos[1:] - a
+    ab2 = np.maximum((ab * ab).sum(axis=1), 1e-30)
+    worst = 0.0
+    for p in ref:
+        ap = p - a
+        t = np.clip((ap * ab).sum(axis=1) / ab2, 0.0, 1.0)
+        d = ap - t[:, None] * ab
+        worst = max(worst, math.sqrt(float((d * d).sum(axis=1).min())))
+    return worst
+
+
 def analyze(samples, refjson, dt, vmax, amax, jmax):
     pos = load_samples(samples)
     with open(refjson) as f:
@@ -66,6 +83,7 @@ def analyze(samples, refjson, dt, vmax, amax, jmax):
     a = np.diff(v, axis=0) / dt
     j = np.diff(a, axis=0) / dt
     dev, dev_at = path_deviation(seg[::1], refp)
+    reach = path_reach(seg, refp)
     end_err = float(np.abs(pos[-1] - refp[-1]).max())
     vtan = np.sqrt((v * v).sum(axis=1))
     return {
@@ -76,7 +94,8 @@ def analyze(samples, refjson, dt, vmax, amax, jmax):
         # one cycle spikes aside: the 99.9th percentile of the jerk
         "j999": float(np.percentile(np.abs(j).max(axis=1), 99.9) / jmax),
         "vtan": float(vtan.max()),
-        "dev": dev,
+        "dev": max(dev, reach),
+        "reach": reach,
         "tol": ref["tol"],
         "end": end_err,
     }
