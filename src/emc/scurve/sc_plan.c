@@ -1094,6 +1094,12 @@ static void spindleRead(sc_cycle_in const *in)
         }
         if (jump && ex.index_wait) {
             ex.index_seen = 1;
+            if (ex.rd_n == 1) {
+                /* the one read kept since the request had nothing before it
+                 * to be checked against: the reset itself, when motion
+                 * clears the request a cycle after the count reset */
+                ex.rd_n = ex.rd_i = 0;
+            }
         }
     }
     /* one read in a row at most is left out: a change that lasts is real */

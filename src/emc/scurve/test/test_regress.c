@@ -330,6 +330,7 @@ static void testBlendAtRest(void)
 static struct {
     double cmd, speed, pos, rate, counts;
     int index_req, armed, delay, at_rev;
+    int late, clear_next;   /* the request cleared a cycle after the reset, as motion does */
 } sp;
 
 static double spRevs(int s)
@@ -360,9 +361,13 @@ static void spScale(int s, double f)
 static void spStep(void)
 {
     double dv = sp.cmd - sp.speed, m = sp.rate * DT, old = sp.pos;
+    if (sp.clear_next) {
+        sp.clear_next = 0;
+        sp.index_req = 0;
+    }
     sp.speed += dv > m ? m : dv < -m ? -m : dv;
     sp.pos += sp.speed * DT;
-    if (!sp.index_req) {
+    if (!sp.index_req || sp.clear_next) {
         return;
     }
     if (sp.at_rev) {
@@ -374,7 +379,11 @@ static void spStep(void)
     } else if (--sp.armed <= 0) {
         /* so many cycles after the request */
         sp.pos = 0.004;
-        sp.index_req = 0;
+        if (sp.late) {
+            sp.clear_next = 1;
+        } else {
+            sp.index_req = 0;
+        }
     }
 }
 
@@ -456,6 +465,54 @@ static void testIndexFirstCycle(void)
                     tap, revs0[k], l.rv, l.ra, l.rj, zmin, zmax);
         }
     }
+}
+
+/* the index in the first cycle after the request, the request cleared a
+ * cycle after the count reset, as motion clears index-enable after the
+ * planner has run: the reset went into the speed history as a spindle
+ * turning backwards fast, and the thread started late */
+static void testIndexLateClear(void)
+{
+    int late;
+    long start[2] = {-1, -1};
+    for (late = 0; late < 2; late++) {
+        EmcPose top, bot;
+        sc_move_in m;
+        sc_cycle_in in;
+        sc_cycle_out out;
+        long c;
+        memset(&top, 0, sizeof(top));
+        bot = top;
+        bot.tran.z = -20;
+        memset(&sp, 0, sizeof(sp));
+        sp.cmd = sp.speed = 10;
+        sp.rate = 1e9;
+        sp.pos = 500.3;
+        sp.delay = 1;
+        sp.late = late;
+        setup(100, 1000, 50000, &top);
+        memset(&m, 0, sizeof(m));
+        scGeomLine(&m.geom, &top, &bot);
+        m.id = 1;
+        m.indexer_jnum = -1;
+        m.term_cond = TC_TERM_COND_PARABOLIC;
+        m.ini_maxvel = 100;
+        m.sync = TC_SYNC_POSITION;
+        m.uu_per_rev = 1.0;
+        m.atspeed = 1;
+        CHECK(scAddMove(&m) == 0, "add thread");
+        spindleIn(&in);
+        for (c = 0; c < 2000 && start[late] < 0; c++) {
+            spStep();
+            scCycle(&in, &out);
+            if (out.pos.tran.z < -1e-6) {
+                start[late] = c;
+            }
+        }
+    }
+    CHECK(start[0] >= 0 && start[1] >= 0 && labs(start[1] - start[0]) <= 1,
+            "index request cleared a cycle late: the thread starts at cycle %ld, not %ld",
+            start[1], start[0]);
 }
 
 /* 6: a feed hold while a thread or tap waits for the index; it starts at
@@ -1216,6 +1273,7 @@ int main(int argc, char **argv)
     testReverseOverride();
     testBlendAtRest();
     testIndexFirstCycle();
+    testIndexLateClear();
     testPauseIndexWait();
     testFastSpindleTap();
     testHelixBlendTime();
