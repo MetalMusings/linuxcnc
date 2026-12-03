@@ -87,6 +87,12 @@ for at, what, args in events:
 ok = wait(lambda: s.interp_state == linuxcnc.INTERP_IDLE and s.queue == 0
           and s.inpos, 600.0)
 time.sleep(0.3)
+# the longest motion controller and command handler cycles, planner included
+tmax = " ".join(subprocess.run(["halcmd", "getp", "motion-%s.tmax" % f],
+                               capture_output=True, text=True).stdout.strip()
+                for f in ("controller", "command-handler"))
+with open(out + ".tmax", "w") as f:
+    f.write(tmax + "\n")
 sampler.terminate()
 sampler.wait()
 err = e.poll()

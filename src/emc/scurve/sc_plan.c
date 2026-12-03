@@ -385,7 +385,7 @@ static double blendLength(sc_move const *pm, sc_move const *m, double hmax)
         }
     }
     double lo = 0.0, hi = hmax;
-    for (k = 0; k < 14; k++) {
+    for (k = 0; k < 9; k++) {
         double mid = 0.5 * (lo + hi);
         if (blendDev(pm, m, mid) <= tol) {
             lo = mid;

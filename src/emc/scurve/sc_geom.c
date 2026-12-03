@@ -82,7 +82,7 @@ static double feedLength(sc_vec const *d)
 double scGeomStretch(sc_geom const *g, double u0, double u1)
 {
     double m = 1.0;
-    int k, n = 64;
+    int k, n = 16;
     if (g->type != SC_QUINTIC) {
         return 1.0;
     }
@@ -386,11 +386,13 @@ double scBlendDeviation(sc_geom const *q, sc_geom const *a, double ua,
     double worst = 0.0;
     /* the replaced corner as a polyline: arcs are sampled finely enough
      * that their chords stay well inside any tolerance a blend uses */
-    for (k = 0; k <= SC_DEV_PATH; k++) {
-        scGeomEval(a, ua + (a->L - ua) * k / SC_DEV_PATH, &path[n++], 0, 0);
+    int na = a->type == SC_LINE ? 1 : SC_DEV_PATH;
+    int nb = b->type == SC_LINE ? 1 : SC_DEV_PATH;
+    for (k = 0; k <= na; k++) {
+        scGeomEval(a, ua + (a->L - ua) * k / na, &path[n++], 0, 0);
     }
-    for (k = 1; k <= SC_DEV_PATH; k++) {
-        scGeomEval(b, ub * k / SC_DEV_PATH, &path[n++], 0, 0);
+    for (k = 1; k <= nb; k++) {
+        scGeomEval(b, ub * k / nb, &path[n++], 0, 0);
     }
     for (k = 1; k < SC_DEV_SAMPLES; k++) {
         sc_vec p;
