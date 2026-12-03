@@ -1,0 +1,33 @@
+# Trajectory bench: trivkins XYZ, commanded position fed straight back,
+# axis commands sampled every servo cycle.
+loadrt [KINS]KINEMATICS
+loadrt [EMCMOT]EMCMOT servo_period_nsec=[EMCMOT]SERVO_PERIOD num_joints=[KINS]JOINTS
+loadrt sampler depth=200000 cfg=ffff
+# halsampler prints six decimals: sample in micrometres
+loadrt scale names=sx,sy,sz
+
+addf motion-command-handler servo-thread
+addf motion-controller servo-thread
+addf sx servo-thread
+addf sy servo-thread
+addf sz servo-thread
+addf sampler.0 servo-thread
+setp sx.gain 1000
+setp sy.gain 1000
+setp sz.gain 1000
+
+net j0 joint.0.motor-pos-cmd => joint.0.motor-pos-fb
+net j1 joint.1.motor-pos-cmd => joint.1.motor-pos-fb
+net j2 joint.2.motor-pos-cmd => joint.2.motor-pos-fb
+
+net xcmd axis.x.pos-cmd => sx.in
+net ycmd axis.y.pos-cmd => sy.in
+net zcmd axis.z.pos-cmd => sz.in
+net xum sx.out => sampler.0.pin.0
+net yum sy.out => sampler.0.pin.1
+net zum sz.out => sampler.0.pin.2
+net cvel motion.current-vel => sampler.0.pin.3
+
+net estop-loop iocontrol.0.user-enable-out => iocontrol.0.emc-enable-in
+net tool-prep-loop iocontrol.0.tool-prepare => iocontrol.0.tool-prepared
+net tool-change-loop iocontrol.0.tool-change => iocontrol.0.tool-changed
