@@ -17,7 +17,7 @@ import analyze
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 VMAX, AMAX, JMAX = 200.0, 2000.0, 50000.0
-DT = 0.001
+DT = 0.001  # servo period, -t
 
 PLANNERS = {
     "tp0": {"PLANNER_TYPE": "0", "TRAJ_EXTRA": ""},
@@ -47,7 +47,7 @@ def run_one(planner, prog, work, override, events=""):
     with open(os.path.join(HERE, "bench.ini.in")) as f:
         ini = f.read()
     subst = {"BENCHDIR": HERE, "VMAX": "%g" % VMAX, "AMAX": "%g" % AMAX,
-             "JMAX": "%g" % JMAX}
+             "JMAX": "%g" % JMAX, "SERVO_PERIOD": "%d" % round(DT * 1e9)}
     subst.update(PLANNERS[planner])
     for k, v in subst.items():
         ini = ini.replace("@%s@" % k, v)
@@ -115,7 +115,11 @@ def main():
                     "e.g. 0.25:0.2:1.8 for a new override every 0.25 s")
     ap.add_argument("-e", "--events", default="",
                     help='e.g. "0.5:pause,1.5:resume,2:feed:0.3,3:abort"')
+    ap.add_argument("-t", "--period", type=float, default=1000,
+                    help="servo period in microseconds, default 1000")
     a = ap.parse_args()
+    global DT
+    DT = a.period * 1e-6
     progs = a.programs.split(",") if a.programs else programs()
     if a.steps:
         a.events = ",".join(filter(None, [a.events, override_steps(a.steps)]))

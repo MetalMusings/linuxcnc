@@ -23,6 +23,11 @@ same steps for every planner and program for one seed (default 1); a MIN
 of 0 holds the feed now and then. Feed steps after the program has
 finished are dropped.
 
+    tests/trajectory-bench/run.py -t 500 -p sc,tp1
+
+-t sets the servo period in microseconds (default 1000); the limits are
+checked from samples at that period.
+
 Planners are defined in run.py: tp0 and tp1 are tpmod with PLANNER_TYPE 0
 and 1, sc is scurvemod. Limits are 200 mm/s, 2000 mm/s^2 and 50000 mm/s^3 on every axis.
 
