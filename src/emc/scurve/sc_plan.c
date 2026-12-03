@@ -146,6 +146,7 @@ static struct {
     double cap_planned;     /* requested speed the profile was planned for */
     double hb_planned;      /* speed allowed at the end of the run then */
     int end_bound;          /* that speed or the end of the queue bound it */
+    int step_planned;       /* the profile stops at the end of the move, single block */
     int force;              /* the run changed under the profile */
     int waiting;            /* held at the start of a run */
     int mode;
@@ -906,6 +907,18 @@ static double revEndTarget(unsigned r, sc_cycle_in const *in)
     return S;
 }
 
+/* single block: where the move at s in run r ends, where the motion
+ * stops, as stock tp does; a move just stopped at the end of is behind it */
+static double stepStop(sc_run const *R, double s)
+{
+    unsigned i = R->p0;
+    while (i != R->p1 && pieceEnd(PC(i)) <= s + 1e-9) {
+        i++;
+    }
+    sc_move const *m = MV(PC(i)->move);
+    return mn(pieceEnd(PC(m->own)), runEnd(R));
+}
+
 /* plan the rest of run r from (v, a) at s: to its end, or running
  * backwards to its start */
 static int planFrom(unsigned r, double s, double v, double a, sc_cycle_in const *in, sc_prof *p,
@@ -932,6 +945,14 @@ static int planFrom(unsigned r, double s, double v, double a, sc_cycle_in const 
     }
     double vt = ex.rev ? revEndTarget(r, in) : endTarget(r, in);
     double vtop = mn(cap, R->V);
+    if (in->stepping && !ex.rev && R->sync != TC_SYNC_POSITION) {
+        double ds = stepStop(R, s) - s;
+        if (ds > 1e-9 && scPlanRun(v, a, 0.0, ds, vtop, R->A, R->J, p) == 0) {
+            return 0;
+        }
+        /* at the end of the move already, or it cannot stop there: the
+         * run as it is */
+    }
     /* no higher than it can speed up to */
     double vhigh = scReachHigh(v, a, D, R->A, R->J);
     if (vhigh >= 0.0 && vt > vhigh) {
@@ -987,6 +1008,7 @@ static int replan(sc_cycle_in const *in)
     ex.prof_s0 = ex.s;
     ex.prof_t = 0.0;
     ex.cap_planned = cap;
+    ex.step_planned = in->stepping;
     ex.hb_planned = ex.rev ? revEndTarget(ex.run, in) : hbNext(ex.run);
     ex.end_bound = (ex.rev ? !revOn(ex.run) : ex.run + 1 == r_tail)
         || p.v1 >= ex.hb_planned * (1.0 - 1e-6);
@@ -1846,7 +1868,8 @@ void scCycle(sc_cycle_in const *in, sc_cycle_out *out)
         int again = ex.force
             || (ex.prof.halt && cap > 0.0)
             || fabs(cap - ex.cap_planned) > 2e-3 * mx(cap, ex.cap_planned) + 1e-9
-            || (ex.end_bound && hbNext(ex.run) > ex.hb_planned * (1.0 + 1e-4) + 1e-9);
+            || (ex.end_bound && hbNext(ex.run) > ex.hb_planned * (1.0 + 1e-4) + 1e-9)
+            || (!in->stepping != !ex.step_planned && ex.mode == EX_PATH);
         if (again && replan(in) != 0 && ex.force) {
             /* the old profile is for a run that changed */
             haltHere(RN(ex.run));

@@ -1265,6 +1265,75 @@ static void testSyncAfterFeedPerRev(void)
     }
 }
 
+/* single block: motion pauses once the move id changes while stepping;
+ * the planner stops at the end of each move first, as stock tp does, not
+ * braking only inside the next one */
+static void testSingleBlock(void)
+{
+    static const double pts[][2] = {{0, 0}, {30, 0}, {30, 20}, {60, 20}, {90, 20}, {90, 0}};
+    EmcPose a, b;
+    sc_move_in m;
+    sc_cycle_in in;
+    sc_cycle_out out;
+    lim l;
+    long c;
+    int k, steps = 0, id_step = -1, done = 0;
+    double over, worst = 0.0;
+    memset(&a, 0, sizeof(a));
+    setup(200, 2000, 50000, &a);
+    for (k = 0; k + 1 < 6; k++) {
+        a.tran.x = pts[k][0];
+        a.tran.y = pts[k][1];
+        b = a;
+        b.tran.x = pts[k + 1][0];
+        b.tran.y = pts[k + 1][1];
+        memset(&m, 0, sizeof(m));
+        scGeomLine(&m.geom, &a, &b);
+        m.id = 1 + k;
+        m.indexer_jnum = -1;
+        m.term_cond = TC_TERM_COND_PARABOLIC;
+        m.tolerance = 0.05;
+        m.vel = 100;
+        m.ini_maxvel = 200;
+        CHECK(scAddMove(&m) == 0, "add move %d", k);
+    }
+    cycleIn(&in);
+    limInit(&l, 200, 2000, 50000);
+    in.pausing = 1;
+    over = -1.0;
+    for (c = 0; c < 100000 && !done; c++) {
+        EmcPose p0 = out.pos;
+        if (in.pausing && (c < 5 || out.v == 0.0)) {
+            if (over >= 0.0) {
+                worst = fmax(worst, over);
+            }
+            /* step: on until the id changes */
+            in.pausing = 0;
+            in.stepping = 1;
+            id_step = c < 5 ? -1 : out.id;
+            over = -1.0;
+            steps++;
+        }
+        scCycle(&in, &out);
+        limStep(&l, &out.pos);
+        if (c > 0 && over >= 0.0) {
+            over += hypot(out.pos.tran.x - p0.tran.x, out.pos.tran.y - p0.tran.y);
+        }
+        if (id_step < 0 && out.id > 0) {
+            id_step = out.id;
+        }
+        if (in.stepping && id_step > 0 && out.id != id_step) {
+            in.stepping = 0;
+            in.pausing = 1;
+            over = 0.0;
+        }
+        done = out.done && c > 10 && !in.stepping;
+    }
+    CHECK(done && limOk(&l) && worst < 0.01 && steps >= 5,
+            "single block: %d steps, %.4f mm on past the end of a move, v %.4f a %.4f j %.4f%s",
+            steps, worst, l.rv, l.ra, l.rj, done ? "" : ", did not finish");
+}
+
 int main(int argc, char **argv)
 {
     int verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
@@ -1284,6 +1353,7 @@ int main(int argc, char **argv)
     testOverrun();
     testAccCap();
     testSyncAfterFeedPerRev();
+    testSingleBlock();
     testTapSpeedBound();
     testSyncAfterDwell();
     if (verbose || failures) {

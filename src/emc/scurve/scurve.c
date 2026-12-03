@@ -669,6 +669,7 @@ int tpRunCycle(TP_STRUCT * const tp, long period)
     in.vlimit = tp->vLimit;
     in.pausing = tp->pausing;
     in.aborting = tp->aborting;
+    in.stepping = emcmotStatus->stepping;
     in.spindle_speed = emcmotStatus->spindle_status[tp->spindle.spindle_num].spindleSpeedIn;
     in.spindles_at_speed = 1;
     for (s = 0; s < emcmotConfig->numSpindles; s++) {

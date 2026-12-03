@@ -71,6 +71,7 @@ typedef struct {
     double vlimit;          /* the max velocity slider, 0 for none */
     int pausing;
     int aborting;
+    int stepping;           /* single block: stop at the end of each move */
     double spindle_speed;   /* revolutions per second, for feed per revolution */
     int spindles_at_speed;
     void (*set_unlock)(int joint, int unlock);
