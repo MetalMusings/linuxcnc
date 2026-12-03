@@ -600,6 +600,8 @@ int tpRunCycle(TP_STRUCT * const tp, long period)
         tp->spindle.waiting_for_index = MOTION_INVALID_ID;
         tp->spindle.waiting_for_atspeed = MOTION_INVALID_ID;
     }
+    tp->spindle.waiting_for_atspeed = out.wait_atspeed ? out.wait_atspeed - 1 : MOTION_INVALID_ID;
+    tp->spindle.waiting_for_index = out.wait_index ? out.wait_index - 1 : MOTION_INVALID_ID;
     tp->currentPos = out.pos;
     if (out.joint_abort) {
         /* stopped in a joint interpolated move: the machine is where its

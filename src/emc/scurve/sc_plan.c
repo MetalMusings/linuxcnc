@@ -22,7 +22,9 @@
  * its own piece */
 #define SC_MOVES 2048
 #define SC_BLEND_PARTS 4
-#define SC_PIECES (SC_MOVES * (SC_BLEND_PARTS + 1) + 8)
+/* at least SC_MOVES * (SC_BLEND_PARTS + 1) + 8; powers of two, so that
+ * the slot of an index runs on in step when the unsigned index wraps */
+#define SC_PIECES 16384
 #define SC_RUNS SC_PIECES
 #define SC_FULL_MARGIN 60
 /* runs ahead the requested feed is looked at */
@@ -116,6 +118,10 @@ enum {
 
 enum { TAP_IN, TAP_REVERSING, TAP_OUT, TAP_FINAL_REVERSAL, TAP_PLACE, TAP_HALT };
 
+#if (SC_MOVES & (SC_MOVES - 1)) || (SC_PIECES & (SC_PIECES - 1)) \
+    || SC_PIECES < SC_MOVES * (SC_BLEND_PARTS + 1) + 8
+#error "SC_MOVES and SC_PIECES must be powers of two, with room for every piece"
+#endif
 #define MV(i) (&moves[(i) % SC_MOVES])
 #define PC(i) (&pieces[(i) % SC_PIECES])
 #define RN(i) (&runs[(i) % SC_RUNS])
@@ -151,6 +157,9 @@ static struct {
     double over_t;          /* time the spindle has been too fast */
     int over_done;
     int tap_state;
+    int rev_skipped;        /* the last spindle read was left out */
+    int atspeed_wait;       /* 1 + the id of a move waiting for at-speed */
+    int index_id;           /* the move waiting for the index */
     /* running backwards */
     int rev;
     unsigned rhint;         /* a run near the motion, to look for one from */
@@ -215,7 +224,7 @@ static void hbWork(int budget)
 {
     while (hb_from != SC_NONE && budget-- > 0) {
         unsigned r = hb_from;
-        if ((int)(r - r_head) < 0 || r >= r_tail) {
+        if ((int)(r - r_head) < 0 || (int)(r - r_tail) >= 0) {
             hb_from = SC_NONE;
             break;
         }
@@ -266,7 +275,7 @@ int scDepth(void)
 
 int scIsMoving(void)
 {
-    return ex.v != 0.0 || ex.index_wait;
+    return ex.v != 0.0 || ex.index_wait || ex.atspeed_wait;
 }
 
 int scJointMoves(void)
@@ -451,6 +460,14 @@ static double blendDev(sc_move const *pm, sc_move const *m, double h)
     sc_geom q;
     blendGeom(pm, m, h, &q);
     return scBlendDeviation(&q, &pm->in.geom, pm->in.geom.L - h, &m->in.geom, h);
+}
+
+static double quarterTurn(sc_geom const *g)
+{
+    if (g->type != SC_ARC || g->angle <= 0.5 * M_PI) {
+        return SC_BIG;
+    }
+    return g->L * 0.5 * M_PI / g->angle;
 }
 
 /* the longest blend within the tolerance, no longer than hmax */
@@ -716,12 +733,20 @@ int scAddMove(sc_move_in const *in)
             sc_piece const *op = PC(pm->own);
             double hmax = mn(0.5 * pm->in.geom.L, 0.5 * m->in.geom.L);
             hmax = mn(hmax, 0.999 * op->L);
-            if (ex.run != SC_NONE && op->run <= ex.run && !ex.rev) {
-                /* leave the motion room to stop before the blend */
+            /* no more than a quarter turn of an arc or helix: a blend leg
+             * over more is far outside any tolerance, and the deviation
+             * check over it costs a search per turn */
+            hmax = mn(hmax, quarterTurn(&pm->in.geom));
+            hmax = mn(hmax, quarterTurn(&m->in.geom));
+            /* the blend starts past the motion, with room for it to stop
+             * before it when it is moving forwards; also when it stands
+             * in the move or runs back over it */
+            double stop = 0.0;
+            if (ex.run != SC_NONE && !ex.rev) {
                 sc_run const *R = RN(ex.run);
-                double stop = scRamp(ex.v, ex.a, 0.0, R->A, R->J, 0);
-                hmax = mn(hmax, pieceEnd(op) - ex.s - stop - 1e-6);
+                stop = scRamp(ex.v, ex.a, 0.0, R->A, R->J, 0);
             }
+            hmax = mn(hmax, pieceEnd(op) - ex.s - stop - 1e-6);
             h = blendLength(pm, m, hmax);
             if (h > 1e-6) {
                 junction = J_BLEND;
@@ -865,11 +890,14 @@ static int planFrom(unsigned r, double s, double v, double a, sc_cycle_in const 
     sc_run const *R = RN(r);
     double D = ex.rev ? mx(0.0, s - R->S0) : mx(0.0, runEnd(R) - s);
     double cap = softCap(R, in);
-    double hbn = ex.rev ? revEndTarget(r, in) : hbNext(r);
+    /* the speed allowed at the end it goes to */
+    double hbn = ex.rev ? R->Hr : hbNext(r);
     *cap_out = cap;
     if (cap <= 0.0) {
         double vlow = scReachDown(v, a, D, R->A, R->J);
-        if (vlow < 0.0) {
+        if (vlow < 0.0 || vlow > hbn * (1.0 + 1e-6) + 1e-9) {
+            /* it cannot stop sooner than the profile it has, which ends
+             * within what the run after allows: keep that one */
             return -1;
         }
         if (vlow <= 0.0) {
@@ -878,7 +906,7 @@ static int planFrom(unsigned r, double s, double v, double a, sc_cycle_in const 
         }
         return scPlanRun(v, a, vlow, D, vlow, R->A, R->J, p);
     }
-    double vt = ex.rev ? hbn : endTarget(r, in);
+    double vt = ex.rev ? revEndTarget(r, in) : endTarget(r, in);
     double vtop = mn(cap, R->V);
     /* no higher than it can speed up to */
     double vhigh = scReachHigh(v, a, D, R->A, R->J);
@@ -902,7 +930,26 @@ static int planFrom(unsigned r, double s, double v, double a, sc_cycle_in const 
     if (v1 > hbn * (1.0 + 1e-6) + 1e-9) {
         sc_print("scurve: run at %f ends at %f, over the %f allowed\n", R->S0, v1, hbn);
     }
-    return scPlanRun(v, a, v1, D, mx(vtop, v1), R->A, R->J, p);
+    if (scPlanRun(v, a, v1, D, mx(vtop, v1), R->A, R->J, p) == 0) {
+        return 0;
+    }
+    /* under a jerk limit the speeds it can end at need not be one span:
+     * it may stop in time and yet not slow to just v1. The highest it
+     * can end at below that, then */
+    if (vlow <= 0.0 && scPlanRun(v, a, 0.0, D, vtop, R->A, R->J, p) == 0) {
+        double lo = 0.0, hi = v1;
+        int k;
+        for (k = 0; k < 40 && hi - lo > 1e-9 * (1.0 + hi); k++) {
+            double mid = 0.5 * (lo + hi);
+            if (scPlanRun(v, a, mid, D, vtop, R->A, R->J, p) == 0) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        return scPlanRun(v, a, lo, D, vtop, R->A, R->J, p);
+    }
+    return -1;
 }
 
 static int replan(sc_cycle_in const *in)
@@ -940,7 +987,9 @@ static int gatesOpen(unsigned r, sc_cycle_in const *in)
             }
         }
     }
+    ex.atspeed_wait = 0;
     if (m->in.atspeed && !in->spindles_at_speed) {
+        ex.atspeed_wait = 1 + m->in.id;
         return 0;
     }
     if (m->in.indexer_jnum != -1 && in->set_unlock) {
@@ -973,18 +1022,29 @@ static void spindleRead(sc_cycle_in const *in)
         return;
     }
     double r = in->spindle_revs(ex.spindle);
-    if (ex.have_revs) {
+    int jump = 0;
+    if (ex.have_revs && !ex.rev_skipped) {
         double d = r - ex.revs;
-        double last = ex.rd_n > 0 ? ex.rdel[(ex.rd_i + SC_RHIST - 1) % SC_RHIST] : d;
-        if (ex.rd_n > 0 && fabs(d - last) > 0.25) {
+        if (ex.rd_n > 0 && fabs(d - ex.rdel[(ex.rd_i + SC_RHIST - 1) % SC_RHIST]) > 0.25) {
             /* the count reset at the index; no spindle changes speed by a
              * quarter of a revolution per cycle. That is the index the
              * move waits for, a cycle before motion clears the request */
-            d = last;
-            if (ex.index_wait) {
-                ex.index_seen = 1;
-            }
+            jump = 1;
         }
+        if (ex.index_wait && !ex.index_seen && in->index_pending
+                && !in->index_pending(ex.spindle)) {
+            /* the index came since the last read: the count may have reset
+             * in between, with no speeds read before to tell */
+            jump = 1;
+        }
+        if (jump && ex.index_wait) {
+            ex.index_seen = 1;
+        }
+    }
+    /* one read in a row at most is left out: a change that lasts is real */
+    ex.rev_skipped = jump;
+    if (ex.have_revs && !jump) {
+        double d = r - ex.revs;
         ex.rdel[ex.rd_i] = d;
         ex.rd_i = (ex.rd_i + 1) % SC_RHIST;
         if (ex.rd_n < SC_RHIST) {
@@ -1047,15 +1107,19 @@ static int syncReady(sc_run const *R, sc_move const *m, sc_cycle_in const *in)
         return 1;
     }
     if (!in->spindles_at_speed) {
+        ex.atspeed_wait = 1 + m->in.id;
         return 0;
     }
+    ex.atspeed_wait = 0;
     if (!ex.index_wait) {
         ex.spindle = m->in.spindle;
         ex.synced = 0;
         ex.have_revs = 0;
+        ex.rev_skipped = 0;
         ex.rd_n = ex.rd_i = 0;
         ex.vrev = ex.arev = 0.0;
         ex.index_wait = 1;
+        ex.index_id = m->in.id;
         ex.index_seen = 0;
         if (in->request_index) {
             in->request_index(ex.spindle);
@@ -1262,6 +1326,7 @@ static int enterRun(unsigned r, sc_cycle_in const *in)
         return -1;
     }
     ex.waiting = 0;
+    ex.atspeed_wait = 0;
     R->entered = 1;
     ex.run = r;
     ex.rhint = r;
@@ -1545,10 +1610,15 @@ static void revEnter(unsigned r, sc_cycle_in const *in)
     ex.run = r;
     ex.rhint = r;
     ex.s = mn(ex.s, runEnd(R));
+    /* the moves from here on are to run again, also when the motion only
+     * goes back within the run it was in */
     if ((int)(r - r_head) < 0) {
-        /* the moves from here on are to run again */
         r_head = r;
+    }
+    if ((int)(R->p0 - p_head) < 0) {
         p_head = R->p0;
+    }
+    if ((int)(PC(R->p0)->move - m_head) < 0) {
         m_head = PC(R->p0)->move;
     }
     if (replan(in) != 0) {
@@ -1567,7 +1637,8 @@ static void revCycle(sc_cycle_in const *in, double t)
             || fabs(cap - ex.cap_planned) > 2e-3 * mx(cap, ex.cap_planned) + 1e-9
             || (ex.end_bound && hb > ex.hb_planned * (1.0 + 1e-4) + 1e-9)
             || hb < ex.hb_planned * (1.0 - 1e-6) - 1e-9;
-        if (again && replan(in) != 0) {
+        if (again && replan(in) != 0 && ex.force) {
+            /* the old profile is for a run that changed */
             haltHere(RN(ex.run));
         }
     }
@@ -1694,7 +1765,10 @@ void scCycle(sc_cycle_in const *in, sc_cycle_out *out)
             unsigned r;
             for (r = r_head; r != r_tail && runEnd(RN(r)) <= ex.s + 1e-12; r++) {
             }
-            if (r == r_tail || in->pausing || in->aborting || ex.rebuilding) {
+            /* a pause waits, except for a thread whose index is asked for
+             * already: the spindle does not wait for it (stock tp alike) */
+            int armed = ex.index_wait && r != r_tail && RN(r)->sync == TC_SYNC_POSITION;
+            if (r == r_tail || (in->pausing && !armed) || in->aborting || ex.rebuilding) {
                 break;
             }
             ex.v = 0.0;
@@ -1774,6 +1848,8 @@ void scCycle(sc_cycle_in const *in, sc_cycle_out *out)
     out->depth = scDepth();
     out->done = out->depth == 0 && ex.v == 0.0;
     out->spindle_sync = ex.synced;
+    out->wait_atspeed = ex.atspeed_wait;
+    out->wait_index = ex.index_wait ? 1 + ex.index_id : 0;
     if (jend_pending && !out->joint_end_valid) {
         out->joint_end_valid = 1;
         memcpy(out->joint_end, jend_buf, sizeof(jend_buf));

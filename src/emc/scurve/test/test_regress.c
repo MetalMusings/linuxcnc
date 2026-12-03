@@ -1,0 +1,571 @@
+/* Regression tests for bugs found in review: each drives the planner
+ * through sc_plan.h the way motion does and checks the axis motion by
+ * differences of positions against the limits, and where it ends.
+ *
+ *  1 a pause, feed 0 or abort during the final deceleration
+ *  2 a short reverse within one run, then forwards
+ *  3 the override lowered while running back and slowing down
+ *  4 a blended move queued with the motion at rest in the last move
+ *  5 the spindle index in the first cycle after it is asked for
+ *  6 a pause while a thread waits for the index
+ *  7 a rigid tap with a spindle that reverses faster than Z can follow
+ *  8 blends between long helices take bounded time
+ */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "emc/scurve/sc_plan.h"
+
+#define DT 0.001
+
+static int failures;
+
+#define CHECK(cond, ...) do { if (!(cond)) { failures++; printf("FAIL %s:%d: ", __FILE__, __LINE__); \
+    printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+/* largest v, a, j over the limits, from positions every DT */
+typedef struct {
+    double h[4][3];
+    int n;
+    double V, A, J, rv, ra, rj;
+} lim;
+
+static void limInit(lim *l, double V, double A, double J)
+{
+    memset(l, 0, sizeof(*l));
+    l->V = V;
+    l->A = A;
+    l->J = J;
+}
+
+static void limStep(lim *l, EmcPose const *p)
+{
+    int i;
+    memmove(l->h[1], l->h[0], sizeof(l->h[0]) * 3);
+    l->h[0][0] = p->tran.x;
+    l->h[0][1] = p->tran.y;
+    l->h[0][2] = p->tran.z;
+    if (++l->n < 4) {
+        return;
+    }
+    for (i = 0; i < 3; i++) {
+        double (*h)[3] = l->h;
+        l->rv = fmax(l->rv, fabs(h[0][i] - h[1][i]) / DT / l->V);
+        l->ra = fmax(l->ra, fabs(h[0][i] - 2 * h[1][i] + h[2][i]) / (DT * DT) / l->A);
+        l->rj = fmax(l->rj, fabs(h[0][i] - 3 * h[1][i] + 3 * h[2][i] - h[3][i]) / (DT * DT * DT) / l->J);
+    }
+}
+
+static int limOk(lim const *l)
+{
+    return l->rv <= 1.0 + 1e-6 && l->ra <= 1.0 + 1e-4 && l->rj <= 1.0 + 1e-3;
+}
+
+static void setup(double V, double A, double J, EmcPose const *start)
+{
+    sc_axlim ax;
+    int i;
+    memset(&ax, 0, sizeof(ax));
+    for (i = 0; i < 3; i++) {
+        ax.vel[i] = V;
+        ax.acc[i] = A;
+        ax.jerk[i] = J;
+    }
+    scReset(start);
+    scSetAxisLimits(&ax);
+    scSetMaxFeedScale(2.0);
+}
+
+static void line(EmcPose *p, double x, double y, double z, int id, double F, double tol)
+{
+    EmcPose e = *p;
+    sc_move_in m;
+    e.tran.x = x;
+    e.tran.y = y;
+    e.tran.z = z;
+    memset(&m, 0, sizeof(m));
+    scGeomLine(&m.geom, p, &e);
+    m.id = id;
+    m.canon_type = 2;
+    m.indexer_jnum = -1;
+    m.term_cond = TC_TERM_COND_PARABOLIC;
+    m.tolerance = tol;
+    m.vel = F;
+    m.ini_maxvel = 200;
+    CHECK(scAddMove(&m) == 0, "add move %d", id);
+    *p = e;
+}
+
+static void cycleIn(sc_cycle_in *in)
+{
+    memset(in, 0, sizeof(*in));
+    in->dt = DT;
+    in->feed_scale = 1.0;
+    in->spindles_at_speed = 1;
+}
+
+/* 1: a stop asked for at any cycle of the final deceleration */
+static void testStopInDecel(void)
+{
+    int k, mode, bad = 0;
+    for (mode = 0; mode < 3; mode++) {
+        for (k = 850; k < 1100; k++) {
+            EmcPose p;
+            sc_cycle_in in;
+            sc_cycle_out out;
+            lim l;
+            int c;
+            memset(&p, 0, sizeof(p));
+            setup(200, 2000, 50000, &p);
+            line(&p, 100, 0, 0, 1, 100, 0.0);
+            cycleIn(&in);
+            limInit(&l, 200, 2000, 50000);
+            for (c = 0; c < 4000; c++) {
+                if (c >= k) {
+                    if (mode == 0) {
+                        in.pausing = 1;
+                    } else if (mode == 1) {
+                        in.feed_scale = 0.0;
+                    } else {
+                        in.aborting = 1;
+                    }
+                }
+                scCycle(&in, &out);
+                limStep(&l, &out.pos);
+                if (out.abort_done || (out.v == 0.0 && c > k + 5)) {
+                    break;
+                }
+            }
+            if (!limOk(&l) || out.pos.tran.x > 100.0 + 1e-9) {
+                if (!bad) {
+                    printf("stop mode %d at %d: v %.4f a %.4f j %.4f x %.6f\n", mode, k, l.rv, l.ra,
+                            l.rj, out.pos.tran.x);
+                }
+                bad++;
+            }
+        }
+    }
+    CHECK(bad == 0, "a stop in the final deceleration: %d of 750 over the limits", bad);
+}
+
+/* 2: back a little within one run, then forwards again to the end */
+static void testShortReverse(void)
+{
+    EmcPose p;
+    sc_cycle_in in;
+    sc_cycle_out out;
+    lim l;
+    int c, phase = 0, i;
+    memset(&p, 0, sizeof(p));
+    setup(200, 2000, 50000, &p);
+    for (i = 1; i <= 3; i++) {
+        line(&p, 10.0 * i, 0, 0, i, 20, 0.01);
+    }
+    cycleIn(&in);
+    memset(&out, 0, sizeof(out));
+    limInit(&l, 200, 2000, 50000);
+    for (c = 0; c < 20000; c++) {
+        double x = out.pos.tran.x;
+        if (phase == 0 && x >= 25) {
+            phase = 1;
+        }
+        if (phase == 1) {
+            in.pausing = 1;
+            if (out.v == 0 && out.a == 0 && scSetReverse(1) == 0) {
+                phase = 2;
+                in.pausing = 0;
+            }
+        }
+        if (phase == 2 && x <= 5) {
+            phase = 3;
+        }
+        if (phase == 3) {
+            in.pausing = 1;
+            if (out.v == 0 && out.a == 0 && scSetReverse(0) == 0) {
+                phase = 4;
+                in.pausing = 0;
+            }
+        }
+        scCycle(&in, &out);
+        limStep(&l, &out.pos);
+        if (phase == 4 && out.done) {
+            break;
+        }
+    }
+    CHECK(phase == 4 && fabs(out.pos.tran.x - 30) < 1e-9, "short reverse: phase %d, ends at %.6f",
+            phase, out.pos.tran.x);
+    CHECK(limOk(&l), "short reverse: v %.4f a %.4f j %.4f", l.rv, l.ra, l.rj);
+}
+
+/* 3: the override lowered at any cycle while running back towards a blend */
+static void testReverseOverride(void)
+{
+    int k, bad = 0;
+    for (k = 50; k < 700; k += 3) {
+        EmcPose p;
+        sc_cycle_in in;
+        sc_cycle_out out;
+        lim l;
+        int c, phase = 0, trev = 0;
+        memset(&p, 0, sizeof(p));
+        setup(200, 2000, 50000, &p);
+        line(&p, 60, 0, 0, 1, 100, 0.5);
+        line(&p, 60, 60, 0, 2, 100, 0.5);
+        cycleIn(&in);
+        memset(&out, 0, sizeof(out));
+        limInit(&l, 200, 2000, 50000);
+        for (c = 0; c < 20000; c++) {
+            if (phase == 0 && out.pos.tran.y >= 45) {
+                phase = 1;
+            }
+            if (phase == 1) {
+                in.pausing = 1;
+                if (out.v == 0 && out.a == 0 && scSetReverse(1) == 0) {
+                    phase = 2;
+                    in.pausing = 0;
+                    trev = c;
+                }
+            }
+            if (phase == 2 && c - trev >= k) {
+                in.feed_scale = 0.3;
+            }
+            scCycle(&in, &out);
+            limStep(&l, &out.pos);
+            if (phase == 2 && c - trev > 10 && out.v == 0.0 && out.a == 0.0) {
+                /* back at the start */
+                break;
+            }
+        }
+        if (!limOk(&l) || hypot(out.pos.tran.x, out.pos.tran.y) > 1e-9) {
+            if (!bad) {
+                printf("reverse override at %d: v %.4f a %.4f j %.4f, at %.4f %.4f\n", k, l.rv, l.ra,
+                        l.rj, out.pos.tran.x, out.pos.tran.y);
+            }
+            bad++;
+        }
+    }
+    CHECK(bad == 0, "override lowered running back: %d over the limits or off the start", bad);
+}
+
+/* 4: a blended move arrives while the motion stands in the last move,
+ * running back or forwards again; then the program runs to its end */
+static void testBlendAtRest(void)
+{
+    int fwd, t;
+    double tols[2] = {2.0, 0.0};
+    for (fwd = 0; fwd < 2; fwd++) {
+        for (t = 0; t < 2; t++) {
+            EmcPose p, prev;
+            sc_cycle_in in;
+            sc_cycle_out out;
+            lim l;
+            int c, phase = 0;
+            double step = 0.0;
+            memset(&p, 0, sizeof(p));
+            setup(200, 2000, 50000, &p);
+            line(&p, 100, 0, 0, 1, 50, tols[t]);
+            cycleIn(&in);
+            memset(&out, 0, sizeof(out));
+            limInit(&l, 200, 2000, 50000);
+            prev = out.pos;
+            for (c = 0; c < 20000; c++) {
+                if (phase == 0 && out.pos.tran.x >= 97) {
+                    phase = 1;
+                    in.pausing = 1;
+                }
+                if (phase == 1 && c > 5 && out.v == 0 && out.a == 0) {
+                    CHECK(scSetReverse(1) == 0, "blend at rest: reverse");
+                    if (fwd) {
+                        CHECK(scSetReverse(0) == 0, "blend at rest: forward");
+                    }
+                    phase = 2;
+                } else if (phase == 2) {
+                    line(&p, 100, 100, 0, 2, 50, tols[t]);
+                    phase = 3;
+                } else if (phase == 3 && c > 200 && !fwd) {
+                    /* forwards to the end */
+                    if (out.v == 0 && out.a == 0) {
+                        in.pausing = 1;
+                        if (scSetReverse(0) == 0) {
+                            phase = 4;
+                        }
+                    }
+                } else if (phase == 3 && fwd) {
+                    phase = 4;
+                }
+                if (phase == 4) {
+                    in.pausing = 0;
+                }
+                scCycle(&in, &out);
+                limStep(&l, &out.pos);
+                if (phase >= 2 && phase <= 3 && in.pausing) {
+                    step = fmax(step, hypot(out.pos.tran.x - prev.tran.x, out.pos.tran.y - prev.tran.y));
+                }
+                prev = out.pos;
+                if (phase == 4 && out.done) {
+                    break;
+                }
+            }
+            CHECK(step < 1e-9, "blend at rest (forwards %d, tolerance %g): steps %.4f at rest", fwd,
+                    tols[t], step);
+            CHECK(limOk(&l), "blend at rest (forwards %d, tolerance %g): v %.4f a %.4f j %.4f", fwd,
+                    tols[t], l.rv, l.ra, l.rj);
+            CHECK(phase == 4 && fabs(out.pos.tran.x - 100) < 1e-9 && fabs(out.pos.tran.y - 100) < 1e-9,
+                    "blend at rest (forwards %d, tolerance %g): ends at %.4f %.4f", fwd, tols[t],
+                    out.pos.tran.x, out.pos.tran.y);
+        }
+    }
+}
+
+/* a simulated spindle: speed limited in its rate of change, an index that
+ * resets the count, optional encoder counts */
+static struct {
+    double cmd, speed, pos, rate, counts;
+    int index_req, armed, delay, at_rev;
+} sp;
+
+static double spRevs(int s)
+{
+    (void)s;
+    return sp.counts > 0 ? floor(sp.pos * sp.counts) / sp.counts : sp.pos;
+}
+
+static int spIndexPending(int s)
+{
+    (void)s;
+    return sp.index_req;
+}
+
+static void spRequestIndex(int s)
+{
+    (void)s;
+    sp.index_req = 1;
+    sp.armed = sp.delay;
+}
+
+static void spScale(int s, double f)
+{
+    (void)s;
+    sp.cmd *= f;
+}
+
+static void spStep(void)
+{
+    double dv = sp.cmd - sp.speed, m = sp.rate * DT, old = sp.pos;
+    sp.speed += dv > m ? m : dv < -m ? -m : dv;
+    sp.pos += sp.speed * DT;
+    if (!sp.index_req) {
+        return;
+    }
+    if (sp.at_rev) {
+        /* at the next whole revolution, a cycle or two after the request */
+        if (sp.armed++ >= 2 && floor(sp.pos) != floor(old)) {
+            sp.pos -= floor(sp.pos);
+            sp.index_req = 0;
+        }
+    } else if (--sp.armed <= 0) {
+        /* so many cycles after the request */
+        sp.pos = 0.004;
+        sp.index_req = 0;
+    }
+}
+
+static void spindleIn(sc_cycle_in *in)
+{
+    cycleIn(in);
+    in->spindle_revs = spRevs;
+    in->index_pending = spIndexPending;
+    in->request_index = spRequestIndex;
+    in->scale_spindle = spScale;
+}
+
+/* a G33 or G33.1 from Z0 to Z-20; returns the cycles it took, or -1 */
+static long syncMove(int tap, double pitch, double V, double A, double J, double pause_from,
+        double pause_s, lim *l, double *zmin, double *zmax)
+{
+    EmcPose top, bot;
+    sc_move_in m;
+    sc_cycle_in in;
+    sc_cycle_out out;
+    long c, t_req = -1;
+    memset(&top, 0, sizeof(top));
+    bot = top;
+    bot.tran.z = -20;
+    setup(V, A, J, &top);
+    memset(&m, 0, sizeof(m));
+    scGeomLine(&m.geom, &top, &bot);
+    m.id = 1;
+    m.indexer_jnum = -1;
+    m.term_cond = TC_TERM_COND_PARABOLIC;
+    m.ini_maxvel = V;
+    m.sync = TC_SYNC_POSITION;
+    m.uu_per_rev = pitch;
+    m.atspeed = 1;
+    if (tap) {
+        m.kind = SC_MOVE_TAP;
+        m.tap_scale = 1;
+    }
+    CHECK(scAddMove(&m) == 0, "add sync move");
+    spindleIn(&in);
+    limInit(l, V, A, J);
+    *zmin = *zmax = 0.0;
+    for (c = 0; c < 400000; c++) {
+        spStep();
+        if (t_req < 0 && sp.index_req) {
+            t_req = c;
+        }
+        in.pausing = pause_s > 0 && t_req >= 0 && c >= t_req + pause_from
+            && c < t_req + pause_from + (long)(pause_s / DT);
+        scCycle(&in, &out);
+        limStep(l, &out.pos);
+        *zmin = fmin(*zmin, out.pos.tran.z);
+        *zmax = fmax(*zmax, out.pos.tran.z);
+        if (out.done && c > 10) {
+            return c;
+        }
+    }
+    return -1;
+}
+
+/* 5: the index in the first cycle after the request, with any count before */
+static void testIndexFirstCycle(void)
+{
+    int tap, k;
+    double revs0[2] = {500.3, -500.3};
+    for (tap = 0; tap < 2; tap++) {
+        for (k = 0; k < 2; k++) {
+            lim l;
+            double zmin, zmax;
+            memset(&sp, 0, sizeof(sp));
+            sp.cmd = sp.speed = 10;
+            sp.rate = 1e9;
+            sp.pos = revs0[k];
+            sp.delay = 1;
+            long c = syncMove(tap, 1.0, 100, 1000, 50000, 0, 0, &l, &zmin, &zmax);
+            CHECK(c > 0, "index in the first cycle (tap %d, count %g): did not finish", tap, revs0[k]);
+            CHECK(limOk(&l) && zmin > -20.5 && zmax < 0.5 && l.rv < 0.3,
+                    "index in the first cycle (tap %d, count %g): v %.4f a %.4f j %.4f, Z %.3f..%.3f",
+                    tap, revs0[k], l.rv, l.ra, l.rj, zmin, zmax);
+        }
+    }
+}
+
+/* 6: a feed hold while a thread or tap waits for the index; it starts at
+ * the index all the same, as with stock tp */
+static void testPauseIndexWait(void)
+{
+    int tap, k;
+    double holds[3] = {0.0, 0.5, 3.0};
+    for (tap = 0; tap < 2; tap++) {
+        for (k = 0; k < 3; k++) {
+            lim l;
+            double zmin, zmax;
+            memset(&sp, 0, sizeof(sp));
+            sp.cmd = sp.speed = 10;
+            sp.rate = 1e9;
+            sp.pos = 500.3;
+            sp.at_rev = 1;
+            long c = syncMove(tap, 1.0, 100, 1000, 50000, 5, holds[k], &l, &zmin, &zmax);
+            CHECK(c > 0, "hold while waiting for the index (tap %d, %g s): did not finish", tap, holds[k]);
+            CHECK(limOk(&l) && zmin > -20.5 && zmax < 0.5 && l.rv < 0.3,
+                    "hold while waiting for the index (tap %d, %g s): v %.4f a %.4f j %.4f, Z %.3f..%.3f",
+                    tap, holds[k], l.rv, l.ra, l.rj, zmin, zmax);
+        }
+    }
+}
+
+/* 7: rigid taps where the spindle reverses faster than Z may accelerate */
+static void testFastSpindleTap(void)
+{
+    static const double cs[][6] = {
+        /* rev/s, pitch, spindle rev/s^2, Z v, a, j */
+        {10, 1.5, 250, 100, 500, 20000},
+        {10, 1.5, 250, 100, 300, 20000},
+        {10, 2.0, 400, 100, 500, 20000},
+    };
+    unsigned k;
+    for (k = 0; k < sizeof(cs) / sizeof(cs[0]); k++) {
+        lim l;
+        double zmin, zmax;
+        memset(&sp, 0, sizeof(sp));
+        sp.cmd = sp.speed = cs[k][0];
+        sp.rate = cs[k][2];
+        sp.at_rev = 1;
+        long c = syncMove(1, cs[k][1], cs[k][3], cs[k][4], cs[k][5], 0, 0, &l, &zmin, &zmax);
+        CHECK(c > 0, "fast spindle tap %u: did not finish", k);
+        CHECK(limOk(&l) && zmin > -22 && zmax < 2, "fast spindle tap %u: v %.4f a %.4f j %.4f, Z %.3f..%.3f",
+                k, l.rv, l.ra, l.rj, zmin, zmax);
+    }
+}
+
+/* 8: queueing a helix after one of many turns takes no longer than after
+ * one of a few */
+static double helixAdd(int turns)
+{
+    EmcPose s, e, e2;
+    PmCartesian c = {0, 0, 0}, n = {0, 0, 1};
+    sc_move_in m;
+    struct timespec a, b;
+    memset(&s, 0, sizeof(s));
+    s.tran.x = 10;
+    setup(200, 2000, 50000, &s);
+    e = s;
+    e.tran.z = -turns;
+    memset(&m, 0, sizeof(m));
+    CHECK(scGeomArc(&m.geom, &s, &e, &c, &n, turns) == 0, "helix");
+    m.id = 1;
+    m.canon_type = 3;
+    m.indexer_jnum = -1;
+    m.term_cond = TC_TERM_COND_PARABOLIC;
+    m.tolerance = 0.05;
+    m.vel = 50;
+    m.ini_maxvel = 200;
+    CHECK(scAddMove(&m) == 0, "add helix");
+    e2 = e;
+    e2.tran.z = e.tran.z - turns;
+    memset(&m, 0, sizeof(m));
+    CHECK(scGeomArc(&m.geom, &e, &e2, &c, &n, turns) == 0, "helix 2");
+    m.id = 2;
+    m.canon_type = 3;
+    m.indexer_jnum = -1;
+    m.term_cond = TC_TERM_COND_PARABOLIC;
+    m.tolerance = 0.05;
+    m.vel = 50;
+    m.ini_maxvel = 200;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    CHECK(scAddMove(&m) == 0, "add helix 2");
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    return (b.tv_sec - a.tv_sec) * 1e6 + (b.tv_nsec - a.tv_nsec) * 1e-3;
+}
+
+static void testHelixBlendTime(void)
+{
+    double t10 = 1e9, t1000 = 1e9;
+    int k;
+    for (k = 0; k < 5; k++) {
+        t10 = fmin(t10, helixAdd(10));
+        t1000 = fmin(t1000, helixAdd(1000));
+    }
+    CHECK(t1000 < 3.0 * t10 + 50.0, "helix blend: %.0f us after 1000 turns, %.0f us after 10", t1000, t10);
+}
+
+int main(int argc, char **argv)
+{
+    int verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
+    testStopInDecel();
+    testShortReverse();
+    testReverseOverride();
+    testBlendAtRest();
+    testIndexFirstCycle();
+    testPauseIndexWait();
+    testFastSpindleTap();
+    testHelixBlendTime();
+    if (verbose || failures) {
+        printf("%s: %d failures\n", failures ? "FAIL" : "ok", failures);
+    } else {
+        printf("ok: 0 failures (regressions)\n");
+    }
+    return failures != 0;
+}

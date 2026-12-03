@@ -79,11 +79,9 @@ double scRamp(double v0, double a0, double vt, double A, double J, sc_prof *p)
 {
     double s = 0.0, v = v0, a, T[3], jk[3];
     int k, n = 0;
-    if (a0 > A) {
-        a0 = A;
-    } else if (a0 < -A) {
-        a0 = -A;
-    }
+    /* a0 may be over A, coming in from a run with more acceleration
+     * allowed: the profile starts from the acceleration there really is
+     * (the ramp then holds it no higher than that, ap >= b0 below) */
     a = a0;
     double vz = v0 + 0.5 * a0 * fabs(a0) / J;
     double dv = vt - vz;
@@ -154,19 +152,17 @@ double scReachUp(double vb, double D, double A, double J)
 
 double scReachDown(double v0, double a0, double D, double A, double J)
 {
-    if (a0 > A) {
-        a0 = A;
-    } else if (a0 < -A) {
-        a0 = -A;
-    }
     double vz = v0 + 0.5 * a0 * fabs(a0) / J;
     if (vz < 0.0) {
         vz = 0.0;
     }
-    if (scRamp(v0, a0, 0.0, A, J, 0) <= D) {
+    /* the same rounding allowance as scPlanRun: a profile that brakes at
+     * the last moment stops within D only to rounding */
+    double tol = 1e-9 * (1.0 + D);
+    if (scRamp(v0, a0, 0.0, A, J, 0) <= D + tol) {
         return 0.0;
     }
-    if (scRamp(v0, a0, vz, A, J, 0) > D) {
+    if (scRamp(v0, a0, vz, A, J, 0) > D + tol) {
         return -1.0;
     }
     double lo = 0.0, hi = vz;
@@ -187,16 +183,11 @@ double scReachHigh(double v0, double a0, double D, double A, double J)
     if (a0 == 0.0) {
         return scReachUp(v0, D, A, J);
     }
-    if (a0 > A) {
-        a0 = A;
-    } else if (a0 < -A) {
-        a0 = -A;
-    }
     double vz = v0 + 0.5 * a0 * fabs(a0) / J;
     if (vz < 0.0) {
         vz = 0.0;
     }
-    if (scRamp(v0, a0, vz, A, J, 0) > D) {
+    if (scRamp(v0, a0, vz, A, J, 0) > D + 1e-9 * (1.0 + D)) {
         return -1.0;
     }
     double lo = vz, hi = vz + 1.0;
@@ -287,12 +278,17 @@ void scPlanTrack(double v0, double a0, double e, double vt, double at, double vm
     /* seen from the target: speeds and accelerations less the target's,
      * which leaves the jerk as it is; the acceleration the target takes
      * is not there to change speed with */
+    /* follow the target's acceleration only as far as leaves a fifth of A
+     * to catch up with: beyond that the motion falls behind and catches up
+     * as the target slows */
+    if (at > 0.8 * A) {
+        at = 0.8 * A;
+    } else if (at < -0.8 * A) {
+        at = -0.8 * A;
+    }
     double w0 = v0 - vt, b0 = a0 - at;
     double wmin = vmin - vt, wmax = vmax - vt;
     double Ar = A - fabs(at);
-    if (Ar < 0.05 * A) {
-        Ar = 0.05 * A;
-    }
     profInit(p, v0, a0);
     p->a1 = at;
     if (wmax <= 0.0 || wmin >= 0.0) {
