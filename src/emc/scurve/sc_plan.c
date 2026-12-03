@@ -1370,9 +1370,12 @@ static int tapCycle(sc_cycle_in const *in, double t, sc_cycle_out *out)
         if (ex.tap_state == TAP_HALT) {
             ex.v = ex.a = ex.j = 0.0;
         } else if (ex.tap_state == TAP_PLACE && fabs(ex.s - R->S0) < 1e-6) {
-            /* back at the start: the tap is done */
+            /* back at the start: the tap is done, and the motion no longer
+             * where the spindle would put it: a synchronized move after
+             * it waits for the index again */
             ex.s = runEnd(R);
             ex.v = ex.a = ex.j = 0.0;
+            ex.synced = 0;
             ex.mode = EX_PATH;
             enterNext(in);
         }
@@ -1911,6 +1914,14 @@ void scCycle(sc_cycle_in const *in, sc_cycle_out *out)
     out->j = ex.v < 0.0 ? -ex.j : ex.j;
     out->depth = scDepth();
     out->done = out->depth == 0 && ex.v == 0.0;
+    if (out->done) {
+        /* the queue ran empty (a dwell, the end of a program): the
+         * spindle turns on while the motion stands, so a synchronized
+         * move after waits for the index again, as with stock tp. Going
+         * on in step took the second of two taps with a dwell between
+         * 15 mm the wrong way at full speed to catch up */
+        ex.synced = 0;
+    }
     out->spindle_sync = ex.synced;
     out->wait_atspeed = ex.atspeed_wait;
     out->wait_index = ex.index_wait ? 1 + ex.index_id : 0;

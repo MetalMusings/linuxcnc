@@ -15,6 +15,7 @@
  *    it, and one that slows down mid-thread without falling behind
  * 11 a thread blended into a taper keeps the taper's limits in the blend
  * 12 a rigid tap behind an accelerating spindle keeps to the speed bound
+ * 13 a tap or thread after a dwell waits for the index again
  */
 #include <math.h>
 #include <stdio.h>
@@ -813,6 +814,91 @@ static void testTapSpeedBound(void)
     tapBound(60, 17.5, 25, 96, 1.85, 4096, "a counted spindle speeding up to near 60 mm/s");
 }
 
+/* 13: two G33.1 (or G33) Z-5..-25 one after the other, with a dwell
+ * between where the queue runs empty while the spindle turns on, or
+ * none. The second went on in step with the first: on the lathe its
+ * catch-up took Z 15 mm up, the wrong way, at full speed. It must stay
+ * within the move and its overrun, and start at the index again */
+static void testSyncAfterDwell(void)
+{
+    int tap, dwell;
+    for (tap = 0; tap < 2; tap++) {
+        for (dwell = 0; dwell < 2; dwell++) {
+            EmcPose top, bot;
+            sc_move_in m;
+            sc_cycle_in in;
+            sc_cycle_out out;
+            lim l;
+            long c;
+            int k, requests = 0, was_req = 0;
+            double zmin = 0, zmax = -1e9;
+            memset(&top, 0, sizeof(top));
+            top.tran.z = -5;
+            bot = top;
+            bot.tran.z = -25;
+            memset(&sp, 0, sizeof(sp));
+            sp.cmd = sp.speed = 10;
+            sp.rate = 1e9;
+            sp.at_rev = 1;
+            setup(100, 1000, 50000, &top);
+            spindleIn(&in);
+            limInit(&l, 100, 1000, 50000);
+            memset(&out, 0, sizeof(out));
+            for (k = 0; k < 2; k++) {
+                memset(&m, 0, sizeof(m));
+                scGeomLine(&m.geom, &top, &bot);
+                m.id = 1 + k;
+                m.indexer_jnum = -1;
+                m.term_cond = TC_TERM_COND_PARABOLIC;
+                m.ini_maxvel = 100;
+                m.sync = TC_SYNC_POSITION;
+                m.uu_per_rev = 1.0;
+                m.atspeed = 1;
+                if (tap) {
+                    m.kind = SC_MOVE_TAP;
+                    m.tap_scale = 1;
+                }
+                CHECK(scAddMove(&m) == 0, "add move %d", k);
+                if (!tap && k == 0) {
+                    /* a thread ends where the next starts: back up first */
+                    sc_move_in b;
+                    memset(&b, 0, sizeof(b));
+                    scGeomLine(&b.geom, &bot, &top);
+                    b.id = 10;
+                    b.indexer_jnum = -1;
+                    b.term_cond = TC_TERM_COND_STOP;
+                    b.vel = b.ini_maxvel = 100;
+                    CHECK(scAddMove(&b) == 0, "add return");
+                }
+                for (c = 0; c < 100000; c++) {
+                    spStep();
+                    scCycle(&in, &out);
+                    limStep(&l, &out.pos);
+                    if (sp.index_req && !was_req) {
+                        requests++;
+                    }
+                    was_req = sp.index_req;
+                    zmin = fmin(zmin, out.pos.tran.z);
+                    zmax = fmax(zmax, out.pos.tran.z);
+                    if (out.done && c > 10) {
+                        break;
+                    }
+                }
+                for (c = 0; dwell && c < 777; c++) {
+                    spStep();
+                    scCycle(&in, &out);
+                    limStep(&l, &out.pos);
+                }
+            }
+            /* a tap runs past the start while the spindle reverses */
+            CHECK(limOk(&l) && zmax < -5 + (tap ? 0.5 : 1e-6) && zmin > -25.5 && requests == 2,
+                    "%s after %s: Z %.3f..%.3f, %d index requests, v %.4f a %.4f j %.4f",
+                    tap ? "tap" : "thread", dwell ? "a dwell" : "another", zmin, zmax, requests,
+                    l.rv, l.ra, l.rj);
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     int verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
@@ -828,6 +914,7 @@ int main(int argc, char **argv)
     testThreadRipple();
     testThreadIntoTaper();
     testTapSpeedBound();
+    testSyncAfterDwell();
     if (verbose || failures) {
         printf("%s: %d failures\n", failures ? "FAIL" : "ok", failures);
     } else {
