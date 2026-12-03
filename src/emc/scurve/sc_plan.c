@@ -1426,7 +1426,9 @@ static int enterRun(unsigned r, sc_cycle_in const *in)
     /* the motion goes on from where it is: at the start of the run, or
      * past it when a halt overran the run before */
     ex.s = mx(ex.s, R->S0);
-    if (R->sync == TC_SYNC_NONE) {
+    if (R->sync != TC_SYNC_POSITION) {
+        /* a feed per revolution follows the spindle by speed only: a
+         * thread after it waits for the index again */
         ex.synced = 0;
     }
     if (m->in.kind == SC_MOVE_TAP) {

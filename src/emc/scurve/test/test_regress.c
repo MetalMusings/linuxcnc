@@ -1117,6 +1117,97 @@ static void testSyncAfterDwell(void)
     }
 }
 
+/* two passes of a thread with G95 feed moves back between them, the
+ * second pass has to wait for the index again: a feed per revolution is
+ * synchronized to the spindle by velocity only, which kept the thread's
+ * sync, and the second pass followed a target counted from the first,
+ * running at the speed cap to catch up with it */
+static void testSyncAfterFeedPerRev(void)
+{
+    int tap;
+    for (tap = 0; tap < 2; tap++) {
+        EmcPose top, bot, out1, out2;
+        sc_move_in m;
+        sc_cycle_in in;
+        sc_cycle_out out;
+        lim l;
+        long c;
+        int k, requests = 0, was_req = 0, done = 0;
+        double vmax1 = 0.0, vmax2 = 0.0;
+        memset(&top, 0, sizeof(top));
+        top.tran.z = -5;
+        bot = top;
+        bot.tran.z = -25;
+        out1 = bot;
+        out1.tran.x = 2;
+        out2 = top;
+        out2.tran.x = 2;
+        memset(&sp, 0, sizeof(sp));
+        sp.cmd = sp.speed = 10;
+        sp.rate = 1e9;
+        sp.at_rev = 1;
+        sp.pos = 0.3;
+        setup(200, 2000, 50000, &top);
+        memset(&m, 0, sizeof(m));
+        m.indexer_jnum = -1;
+        m.term_cond = TC_TERM_COND_STOP;
+        m.ini_maxvel = 200;
+        for (k = 0; k < 2; k++) {
+            m.kind = tap ? SC_MOVE_TAP : SC_MOVE_PATH;
+            m.tap_scale = 1;
+            scGeomLine(&m.geom, &top, &bot);
+            m.id = 1 + 10 * k;
+            m.sync = TC_SYNC_POSITION;
+            m.uu_per_rev = 1.5;
+            m.atspeed = 1;
+            m.vel = 0;
+            CHECK(scAddMove(&m) == 0, "add pass %d", k);
+            if (k == 0) {
+                /* G1 out, back and in again at 0.2 mm/rev */
+                EmcPose const *pts[4] = {tap ? &top : &bot, tap ? &out2 : &out1, &out2, &top};
+                int i;
+                m.kind = SC_MOVE_PATH;
+                m.sync = TC_SYNC_VELOCITY;
+                m.uu_per_rev = 0.2;
+                m.atspeed = 0;
+                for (i = 0; i < 3; i++) {
+                    if (scGeomLine(&m.geom, pts[i], pts[i + 1]) != 0) {
+                        continue;
+                    }
+                    m.id = 2 + i;
+                    CHECK(scAddMove(&m) == 0, "add feed move %d", i);
+                }
+            }
+        }
+        spindleIn(&in);
+        limInit(&l, 200, 2000, 50000);
+        for (c = 0; c < 200000 && !done; c++) {
+            spStep();
+            in.spindle_speed = sp.speed;
+            scCycle(&in, &out);
+            limStep(&l, &out.pos);
+            if (sp.index_req && !was_req) {
+                requests++;
+            }
+            was_req = sp.index_req;
+            if (out.id == 1 && fabs(out.v) > vmax1) {
+                vmax1 = fabs(out.v);
+            }
+            if (out.id == 11 && fabs(out.v) > vmax2) {
+                vmax2 = fabs(out.v);
+            }
+            done = out.done && c > 10;
+        }
+        /* the second pass after the index, a thread no faster than the
+         * first, which catches up with the spindle from rest the same way
+         * (a tap goes back to its start faster) */
+        CHECK(done && limOk(&l) && requests == 2 && (tap || vmax2 < vmax1 * 1.2),
+                "%s pass after G95 moves: %d index requests, passes up to %.2f and %.2f mm/s, "
+                "v %.4f a %.4f j %.4f%s", tap ? "tap" : "thread", requests, vmax1, vmax2,
+                l.rv, l.ra, l.rj, done ? "" : ", did not finish");
+    }
+}
+
 int main(int argc, char **argv)
 {
     int verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
@@ -1134,6 +1225,7 @@ int main(int argc, char **argv)
     testThreadCatchUp();
     testOverrun();
     testAccCap();
+    testSyncAfterFeedPerRev();
     testTapSpeedBound();
     testSyncAfterDwell();
     if (verbose || failures) {
