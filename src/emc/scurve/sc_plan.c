@@ -1367,7 +1367,6 @@ static int tapCycle(sc_cycle_in const *in, double t, sc_cycle_out *out)
     sc_move const *m = MV(PC(R->p0)->move);
     double L = m->in.geom.L, x = ex.s - R->S0;
     double over = SC_TAP_OVER * fabs(ex.sync_upr);
-    (void)out;
     if (in->aborting && ex.tap_state != TAP_HALT) {
         ex.tap_state = TAP_HALT;
         scPlanHalt(ex.v, ex.a, R->A, R->J, &ex.prof);
@@ -1412,6 +1411,11 @@ static int tapCycle(sc_cycle_in const *in, double t, sc_cycle_out *out)
             tgt = syncTarget();
             vt = ex.vrev * ex.sync_upr;
             at = ex.arev * ex.sync_upr;
+            if (ex.tap_state == TAP_IN) {
+                /* a spindle the axis cannot keep up with on the way in is
+                 * reported, as for a thread: the tap would break */
+                overrunCheck(R, vt, t, out);
+            }
             if (tgt > R->S0 + L + over) {
                 tgt = R->S0 + L + over;
                 vt = at = 0.0;

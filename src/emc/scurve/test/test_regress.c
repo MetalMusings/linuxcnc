@@ -915,6 +915,8 @@ static void testOverrun(void)
         {12.0, 0.95, 4096},
     };
     unsigned k;
+    int tap;
+    for (tap = 0; tap < 2; tap++)
     for (k = 0; k < sizeof(cs) / sizeof(cs[0]); k++) {
         EmcPose top, bot, back;
         sc_move_in m;
@@ -947,8 +949,14 @@ static void testOverrun(void)
         m.sync = TC_SYNC_POSITION;
         m.uu_per_rev = pitch;
         m.atspeed = 1;
+        if (tap) {
+            m.kind = SC_MOVE_TAP;
+            m.tap_scale = 1;
+            back.tran.z = top.tran.z;
+        }
         CHECK(scAddMove(&m) == 0, "add thread");
-        scGeomLine(&m.geom, &bot, &back);
+        m.kind = SC_MOVE_PATH;
+        scGeomLine(&m.geom, tap ? &top : &bot, &back);
         m.id = 2;
         m.vel = 100;
         m.sync = TC_SYNC_NONE;
@@ -965,8 +973,8 @@ static void testOverrun(void)
             done = out.done && c > 10;
         }
         CHECK(done && limOk(&l) && reported == (cs[k][1] > 1.0),
-                "thread at %g of the axis speed (%g rev/s, %g counts): overrun %sreported%s",
-                cs[k][1], cs[k][0], cs[k][2], reported ? "" : "not ", done ? "" : ", did not finish");
+                "%s at %g of the axis speed (%g rev/s, %g counts): overrun %sreported%s",
+                tap ? "tap" : "thread", cs[k][1], cs[k][0], cs[k][2], reported ? "" : "not ", done ? "" : ", did not finish");
     }
 }
 
