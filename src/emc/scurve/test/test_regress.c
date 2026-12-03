@@ -1334,6 +1334,52 @@ static void testSingleBlock(void)
             steps, worst, l.rv, l.ra, l.rj, done ? "" : ", did not finish");
 }
 
+/* a rapid into a feed move, and a feed move into a rapid, under G64:
+ * the corner is reached at rest, not blended, as with stock tp */
+static void testRapidFeedCorner(void)
+{
+    int order;
+    for (order = 0; order < 2; order++) {
+        EmcPose a, b, c2;
+        sc_move_in m;
+        sc_cycle_in in;
+        sc_cycle_out out;
+        long c;
+        double dmin = 1e9;
+        memset(&a, 0, sizeof(a));
+        b = a;
+        b.tran.x = 30;
+        c2 = b;
+        c2.tran.y = 20;
+        setup(200, 2000, 50000, &a);
+        memset(&m, 0, sizeof(m));
+        m.indexer_jnum = -1;
+        m.term_cond = TC_TERM_COND_PARABOLIC;
+        m.tolerance = 0.5;
+        m.ini_maxvel = 200;
+        scGeomLine(&m.geom, &a, &b);
+        m.id = 1;
+        m.canon_type = order ? 2 : 1;
+        m.vel = order ? 100 : 200;
+        CHECK(scAddMove(&m) == 0, "add first");
+        scGeomLine(&m.geom, &b, &c2);
+        m.id = 2;
+        m.canon_type = order ? 1 : 2;
+        m.vel = order ? 200 : 100;
+        CHECK(scAddMove(&m) == 0, "add second");
+        cycleIn(&in);
+        for (c = 0; c < 100000; c++) {
+            scCycle(&in, &out);
+            dmin = fmin(dmin, hypot(out.pos.tran.x - 30, out.pos.tran.y));
+            if (out.done && c > 10) {
+                break;
+            }
+        }
+        CHECK(dmin < 1e-9, "%s: passes the corner %.4f mm off",
+                order ? "feed into a rapid" : "rapid into a feed", dmin);
+    }
+}
+
 int main(int argc, char **argv)
 {
     int verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
@@ -1354,6 +1400,7 @@ int main(int argc, char **argv)
     testAccCap();
     testSyncAfterFeedPerRev();
     testSingleBlock();
+    testRapidFeedCorner();
     testTapSpeedBound();
     testSyncAfterDwell();
     if (verbose || failures) {

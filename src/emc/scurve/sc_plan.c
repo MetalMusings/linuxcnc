@@ -17,6 +17,7 @@
 #define sc_print(...) fprintf(stderr, __VA_ARGS__)
 #endif
 #include "sc_plan.h"
+#include "motion_types.h"
 
 /* queue sizes: a move is at most a blend in SC_BLEND_PARTS pieces and
  * its own piece */
@@ -749,7 +750,11 @@ int scAddMove(sc_move_in const *in)
         int lines = pm->in.geom.type == SC_LINE && m->in.geom.type == SC_LINE;
         int gated = pm->in.indexer_jnum != -1 || m->in.indexer_jnum != -1 || m->in.atspeed
             || pm->in.sync != m->in.sync || pm->in.uu_per_rev != m->in.uu_per_rev
-            || pm->in.kind != SC_MOVE_PATH || m->in.kind != SC_MOVE_PATH;
+            || pm->in.kind != SC_MOVE_PATH || m->in.kind != SC_MOVE_PATH
+            /* a rapid and a feed move are not blended, nor joined: the
+             * feed starts at rest where it is programmed (stock tp alike) */
+            || (pm->in.canon_type == EMC_MOTION_TYPE_TRAVERSE)
+                != (m->in.canon_type == EMC_MOTION_TYPE_TRAVERSE);
         if (!gated && lines && ang < 1e-9
                 && (tc == TC_TERM_COND_PARABOLIC || tc == TC_TERM_COND_TANGENT
                     || tc == TC_TERM_COND_EXACT)) {
