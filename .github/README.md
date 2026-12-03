@@ -26,6 +26,13 @@ In the G-code, use `G64 P<tolerance>`: corners are blended within that
 distance of the programmed path. `G64` without P has no tolerance;
 `G61` stops exactly at each corner.
 
+It behaves like the standard planner where an operator would notice: a
+rapid and a feed move meet at rest, single block stops at the end of each
+block, the max velocity slider at 0 holds the motion, and a thread or
+rigid tap too fast for the axis stops with an error. On a running
+machine, `halcmd show pin scurvemod` shows how close the axes came to
+their limits; `scurvemod.limit-count` stays 0.
+
 More about the planner, its limits and its tests in
 [src/emc/scurve/README.md](https://github.com/MetalMusings/linuxcnc/blob/scurve/src/emc/scurve/README.md).
 The rest of the code is LinuxCNC; see its

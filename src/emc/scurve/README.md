@@ -84,7 +84,8 @@ are left out: their joints keep to the joint limits.
   turned into a speed cap and tangential A and J for a piece of path from
   bounds of its first three derivatives.
 * `sc_plan.c`: the queue. Corners within the tolerance get a quintic blend
-  of up to half of each move. The path is cut into pieces, and pieces with
+  of up to half of each move; a rapid and a feed move are not blended,
+  and meet at rest. The path is cut into pieces, and pieces with
   like limits form runs with zero acceleration between them, where one
   run is faster than slowing down or speeding up at a knot between them. A backward
   pass keeps the highest speed at each run start that still stops at the
@@ -97,7 +98,8 @@ are left out: their joints keep to the joint limits.
   end, looking up to 24 runs ahead for feed changes. The per cycle
   executor follows the profile, and plans the rest of the run again from
   the current speed and acceleration when the override, the max velocity
-  slider, a pause or new moves change what it may do.
+  slider, a pause or new moves change what it may do. The slider at 0
+  holds the motion; in single block each move ends at rest.
 * Spindle synchronized moves. Feed per revolution (G95) caps the speed
   at the spindle speed times the feed. Threading (G33, G76) waits for the
   spindle to be at speed and for its index, then follows
@@ -109,9 +111,13 @@ are left out: their joints keep to the joint limits.
   The spindle speed and acceleration come from its position over the last
   10 ms. Where the thread has to slow down for its end, the run's profile
   takes over. A feed hold waits for the end of the synchronized moves.
+  A spindle the axes cannot keep up with for 0.1 s stops the program with
+  an error, as with the standard planner. A thread after other moves,
+  G95 feed moves included, waits for the index again.
 * Rigid tapping (G33.1) follows the spindle in, reverses it at the bottom,
   follows it out with its acceleration, reverses it again at the start
-  and goes back to the start, all within the axis limits.
+  and goes back to the start, all within the axis limits. A spindle too
+  fast for the axis on the way in is an error, as for a thread.
 * Feed moves after a spindle start or speed change wait for at-speed.
   M62, M63, M67 change their outputs where the next move starts (where
   the blend into it starts). A locking indexer move stops the motion,
@@ -148,3 +154,6 @@ synchronized outputs and a locking indexer with this planner;
 tests/motion/spindle-sync-scurve,
 tests/motion/spindle-angle-offset, tests/ptp-robot and
 tests/twp-native-ptp pass with `TPMOD = scurvemod` added to their INI.
+The whole LinuxCNC test suite, run with `TPMOD=scurvemod` exported,
+passes but for tests/abort/g64/g64, which expects the standard planner's
+blend for `G64` without P.
