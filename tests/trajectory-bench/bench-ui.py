@@ -5,7 +5,8 @@
 #   BENCH_OUT      where the samples go
 #   BENCH_OVERRIDE feed override, default 1
 #   BENCH_EVENTS   things to do while it runs, seconds after the start:
-#                  "0.5:pause,1.5:resume,2:feed:0.3,3:abort,4:run,5:step";
+#                  "0.5:pause,1.5:resume,2:feed:0.3,3:abort,4:run,5:step",
+#                  reverse and forward set the direction (while paused);
 #                  feed steps after the program has finished are dropped
 import os
 import subprocess
@@ -96,6 +97,10 @@ for at, what, args in events:
         wait(lambda: s.interp_state != linuxcnc.INTERP_IDLE, 5.0)
     elif what == "step":
         c.auto(linuxcnc.AUTO_STEP)
+    elif what == "reverse":
+        c.auto(linuxcnc.AUTO_REVERSE)
+    elif what == "forward":
+        c.auto(linuxcnc.AUTO_FORWARD)
     else:
         fail("unknown event " + what)
 ok = wait(lambda: s.interp_state == linuxcnc.INTERP_IDLE and s.queue == 0

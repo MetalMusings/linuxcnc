@@ -6,8 +6,6 @@
 *   is in sc_plan.c, the geometry in sc_geom.c and the one dimensional
 *   profiles in sc_prof.c.
 *
-*   Not supported yet: running the program backwards.
-*
 * License: GPL Version 2
 * System: Linux
 ********************************************************************/
@@ -811,17 +809,17 @@ int tpIsMoving(TP_STRUCT const * const tp)
     return scIsMoving();
 }
 
+/* run back over the moves done, or forwards again: only at rest */
 int tpSetRunDir(TP_STRUCT * const tp, tc_direction_t dir)
 {
-    if (!tp) {
+    if (!tp || (dir != TC_DIR_FORWARD && dir != TC_DIR_REVERSE)) {
         return TP_ERR_FAIL;
     }
-    if (dir == TC_DIR_FORWARD) {
-        tp->reverse_run = TC_DIR_FORWARD;
-        return TP_ERR_OK;
+    if (scSetReverse(dir == TC_DIR_REVERSE) != 0) {
+        return TP_ERR_FAIL;
     }
-    /* running backwards is not supported yet */
-    return TP_ERR_FAIL;
+    tp->reverse_run = dir;
+    return TP_ERR_OK;
 }
 
 void tpToggleDIOs(TC_STRUCT * const tc)

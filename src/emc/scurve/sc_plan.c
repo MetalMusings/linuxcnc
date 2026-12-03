@@ -86,6 +86,7 @@ typedef struct {
     double upr;
     int stop_in;            /* the motion stops at its start */
     double Hb;              /* highest speed at its start that still stops in time */
+    double Hr;              /* the same running backwards */
     double excess;          /* length at its end above its cap */
     int entered;
 } sc_run;
@@ -94,6 +95,9 @@ static sc_move moves[SC_MOVES];
 static sc_piece pieces[SC_PIECES];
 static sc_run runs[SC_RUNS];
 static unsigned m_head, m_tail, p_head, p_tail, r_head, r_tail;
+/* the moves done are kept from m_hist on, as are their pieces and runs,
+ * for running back over them: the oldest go when the room is needed */
+static unsigned m_hist, p_hist, r_hist;
 static sc_axlim axl;
 static double max_scale = 1.0;
 static EmcPose goal;
@@ -147,6 +151,15 @@ static struct {
     double over_t;          /* time the spindle has been too fast */
     int over_done;
     int tap_state;
+    /* running backwards */
+    int rev;
+    unsigned rhint;         /* a run near the motion, to look for one from */
+    unsigned rev_front;     /* the speeds allowed from here back may be stale */
+    int front_set;
+    int rebuilding;         /* working them out again before running forwards */
+    unsigned rb_r, rb_lo;
+    int hr_busy;            /* working out Hr from the oldest run kept on */
+    unsigned hr_r, hr_end;
 } ex;
 
 static double mn(double a, double b)
@@ -219,6 +232,7 @@ static void hbWork(int budget)
 void scReset(EmcPose const *pos)
 {
     m_head = m_tail = p_head = p_tail = r_head = r_tail = 0;
+    m_hist = p_hist = r_hist = 0;
     hb_from = SC_NONE;
     njoint_moves = 0;
     jend_pending = 0;
@@ -241,7 +255,8 @@ void scSetMaxFeedScale(double scale)
 
 int scQueueFull(void)
 {
-    return (int)(m_tail - m_head) >= SC_MOVES - SC_FULL_MARGIN;
+    /* the moves done are not given up while the motion may run back */
+    return (int)(m_tail - (ex.rev ? m_hist : m_head)) >= SC_MOVES - SC_FULL_MARGIN;
 }
 
 int scDepth(void)
@@ -569,7 +584,7 @@ static int lowerBack(unsigned lr)
         RN(r)->Hb = h;
         reached = r == stop;
     }
-    if (ex.run != SC_NONE && reached) {
+    if (ex.run != SC_NONE && reached && !ex.rev) {
         /* the end of the run the motion is in has a lower speed allowed:
          * it has to be able to slow down to it */
         sc_run const *R = RN(ex.run);
@@ -598,6 +613,9 @@ static int layOut(unsigned mi, sc_move *pm, int junction, double h, int may_join
             pm->h_out = h;
         }
         S = pieceEnd(last);
+    } else if (p_tail != p_hist) {
+        /* after the moves done, wherever the motion has run back to */
+        S = pieceEnd(PC(p_tail - 1));
     } else {
         S = ex.s;
     }
@@ -633,7 +651,7 @@ static int layOut(unsigned mi, sc_move *pm, int junction, double h, int may_join
             restore(pm);
             return -1;
         }
-        if (ex.run == lr && junction == J_BLEND) {
+        if (ex.run == lr && junction == J_BLEND && !ex.rev) {
             /* the motion is in it: it has to make the new end */
             sc_run const *R = RN(lr);
             double vlow = scReachDown(ex.v, ex.a, R->S0 + R->D - ex.s, R->A, R->J);
@@ -654,10 +672,27 @@ static int layOut(unsigned mi, sc_move *pm, int junction, double h, int may_join
     return 0;
 }
 
+/* forget the oldest moves done while the ring needs the room */
+static void histTrim(void)
+{
+    while ((int)(m_tail - m_hist) >= SC_MOVES - 1 && (int)(m_hist - m_head) < 0) {
+        m_hist++;
+        while ((int)(p_hist - p_head) < 0 && (int)(PC(p_hist)->move - m_hist) < 0) {
+            p_hist++;
+        }
+        while ((int)(r_hist - r_head) < 0 && (int)(RN(r_hist)->p1 - p_hist) < 0) {
+            r_hist++;
+        }
+    }
+}
+
 int scAddMove(sc_move_in const *in)
 {
     if (scQueueFull()) {
         return -1;
+    }
+    if (!ex.rev) {
+        histTrim();
     }
     unsigned mi = m_tail;
     sc_move *m = MV(mi);
@@ -681,7 +716,7 @@ int scAddMove(sc_move_in const *in)
             sc_piece const *op = PC(pm->own);
             double hmax = mn(0.5 * pm->in.geom.L, 0.5 * m->in.geom.L);
             hmax = mn(hmax, 0.999 * op->L);
-            if (ex.run != SC_NONE && op->run <= ex.run) {
+            if (ex.run != SC_NONE && op->run <= ex.run && !ex.rev) {
                 /* leave the motion room to stop before the blend */
                 sc_run const *R = RN(ex.run);
                 double stop = scRamp(ex.v, ex.a, 0.0, R->A, R->J, 0);
@@ -756,14 +791,81 @@ static double endTarget(unsigned r, sc_cycle_in const *in)
     return mn(S, RN(r + 1)->Hb);
 }
 
-/* plan the rest of run r from (v, a) at s */
+/* whether run r may be run backwards: kept whole, and of path moves
+ * without a spindle or an indexer, which running backwards leaves alone */
+static int revOk(unsigned r)
+{
+    if ((int)(r - r_hist) < 0 || (int)(r - r_tail) >= 0) {
+        return 0;
+    }
+    sc_run const *R = RN(r);
+    if ((int)(R->p0 - p_hist) < 0 || R->sync != TC_SYNC_NONE) {
+        return 0;
+    }
+    sc_move const *m = MV(PC(R->p0)->move);
+    sc_move const *m1 = MV(PC(R->p1)->move);
+    return m->in.kind == SC_MOVE_PATH && m->in.indexer_jnum == -1
+        && m1->in.kind == SC_MOVE_PATH && m1->in.indexer_jnum == -1;
+}
+
+/* the motion can run back over the knot at the start of run r into r - 1 */
+static int revOn(unsigned r)
+{
+    return r != r_hist && !RN(r)->stop_in && revOk(r - 1);
+}
+
+/* the speed allowed at the start of run r running backwards, from the
+ * oldest run kept on: the motion has to be able to stop where it cannot go
+ * on back, at a stop, where the moves kept end, or before a move it cannot
+ * run backwards */
+static double hrCompute(unsigned r)
+{
+    if (!revOn(r)) {
+        return 0.0;
+    }
+    sc_run const *R = RN(r), *Rp = RN(r - 1);
+    return mn(mn(R->V, Rp->V), scReachUp(Rp->Hr, Rp->D, Rp->A, Rp->J));
+}
+
+static void hrWork(int budget)
+{
+    while (ex.hr_busy && budget-- > 0) {
+        RN(ex.hr_r)->Hr = hrCompute(ex.hr_r);
+        if (ex.hr_r == ex.hr_end) {
+            ex.hr_busy = 0;
+            break;
+        }
+        ex.hr_r++;
+    }
+}
+
+/* the speed to plan for at the start of run r running backwards, with the
+ * override and the runs up to a window back (endTarget backwards) */
+static double revEndTarget(unsigned r, sc_cycle_in const *in)
+{
+    if (!revOn(r)) {
+        return 0.0;
+    }
+    unsigned w = (int)(r - r_hist) > SC_WINDOW ? r - SC_WINDOW : r_hist;
+    double S = RN(w)->Hr;
+    unsigned j;
+    for (j = w + 1; (int)(j - r) <= 0; j++) {
+        sc_run const *R = RN(j), *Rp = RN(j - 1);
+        double cap = mn(R->Hr, mn(softCap(R, in), softCap(Rp, in)));
+        S = mn(cap, scReachUp(S, Rp->D, Rp->A, Rp->J));
+    }
+    return S;
+}
+
+/* plan the rest of run r from (v, a) at s: to its end, or running
+ * backwards to its start */
 static int planFrom(unsigned r, double s, double v, double a, sc_cycle_in const *in, sc_prof *p,
         double *cap_out)
 {
     sc_run const *R = RN(r);
-    double D = mx(0.0, runEnd(R) - s);
+    double D = ex.rev ? mx(0.0, s - R->S0) : mx(0.0, runEnd(R) - s);
     double cap = softCap(R, in);
-    double hbn = hbNext(r);
+    double hbn = ex.rev ? revEndTarget(r, in) : hbNext(r);
     *cap_out = cap;
     if (cap <= 0.0) {
         double vlow = scReachDown(v, a, D, R->A, R->J);
@@ -776,7 +878,7 @@ static int planFrom(unsigned r, double s, double v, double a, sc_cycle_in const 
         }
         return scPlanRun(v, a, vlow, D, vlow, R->A, R->J, p);
     }
-    double vt = endTarget(r, in);
+    double vt = ex.rev ? hbn : endTarget(r, in);
     double vtop = mn(cap, R->V);
     /* no higher than it can speed up to */
     double vhigh = scReachHigh(v, a, D, R->A, R->J);
@@ -814,8 +916,9 @@ static int replan(sc_cycle_in const *in)
     ex.prof_s0 = ex.s;
     ex.prof_t = 0.0;
     ex.cap_planned = cap;
-    ex.hb_planned = hbNext(ex.run);
-    ex.end_bound = ex.run + 1 == r_tail || p.v1 >= ex.hb_planned * (1.0 - 1e-6);
+    ex.hb_planned = ex.rev ? revEndTarget(ex.run, in) : hbNext(ex.run);
+    ex.end_bound = (ex.rev ? !revOn(ex.run) : ex.run + 1 == r_tail)
+        || p.v1 >= ex.hb_planned * (1.0 - 1e-6);
     ex.force = 0;
     return 0;
 }
@@ -1161,6 +1264,7 @@ static int enterRun(unsigned r, sc_cycle_in const *in)
     ex.waiting = 0;
     R->entered = 1;
     ex.run = r;
+    ex.rhint = r;
     /* the motion goes on from where it is: at the start of the run, or
      * past it when a halt overran the run before */
     ex.s = mx(ex.s, R->S0);
@@ -1252,6 +1356,24 @@ static void finishAll(sc_cycle_in const *in)
 
 static void locate(sc_cycle_in const *in)
 {
+    if (ex.rev) {
+        /* back over the pieces kept; no outputs are set again */
+        if (p_tail == p_hist) {
+            return;
+        }
+        if (ex.piece == SC_NONE || (int)(ex.piece - p_hist) < 0 || (int)(ex.piece - p_tail) >= 0) {
+            ex.piece = p_tail - 1;
+        }
+        while (ex.piece != p_hist && (ex.s < PC(ex.piece)->S0
+                    || (ex.s == PC(ex.piece)->S0 && ex.v > 0.0))) {
+            ex.piece--;
+        }
+        while (ex.piece + 1 != p_tail && ex.s > pieceEnd(PC(ex.piece))) {
+            ex.piece++;
+        }
+        ex.cur_move = PC(ex.piece)->move;
+        return;
+    }
     if (p_head == p_tail) {
         return;
     }
@@ -1328,6 +1450,186 @@ static void clearAll(void)
     ex.s = s;
 }
 
+/* ------------------------------------------------------------ backwards */
+
+int scSetReverse(int rev)
+{
+    rev = rev != 0;
+    if (rev == ex.rev) {
+        return 0;
+    }
+    if (ex.v != 0.0 || ex.a != 0.0 || ex.mode != EX_PATH || ex.index_wait) {
+        return -1;
+    }
+    if (rev) {
+        /* the speeds allowed at the run starts are kept from the run the
+         * motion is in on; those of the runs it goes back into are not */
+        unsigned front = ex.run != SC_NONE ? ex.run : r_head;
+        if (front == r_tail && r_tail != r_hist) {
+            front = r_tail - 1;
+        }
+        if (!ex.front_set || (int)(front - ex.rev_front) > 0) {
+            ex.rev_front = front;
+            ex.front_set = 1;
+        }
+        ex.rebuilding = 0;
+        /* the speeds allowed running back, before it starts */
+        if (r_tail != r_hist) {
+            ex.hr_busy = 1;
+            ex.hr_r = r_hist;
+            ex.hr_end = r_tail - 1;
+        }
+    } else if (ex.front_set && r_tail != r_hist) {
+        /* work them out again from there back to the motion before it
+         * runs forwards */
+        ex.rebuilding = 1;
+        ex.rb_r = (int)(ex.rev_front - r_tail) >= 0 ? r_tail - 1 : ex.rev_front;
+        ex.rb_lo = r_head;
+    }
+    if (!rev) {
+        ex.hr_busy = 0;
+    }
+    ex.rev = rev;
+    ex.run = SC_NONE;
+    ex.waiting = 0;
+    ex.force = 0;
+    ex.j = 0.0;
+    return 0;
+}
+
+static void rebuildWork(int budget)
+{
+    while (ex.rebuilding && budget-- > 0) {
+        if ((int)(ex.rb_r - r_tail) < 0 && (int)(ex.rb_r - r_head) >= 0) {
+            RN(ex.rb_r)->Hb = hbCompute(ex.rb_r);
+        }
+        if (ex.rb_r == ex.rb_lo || (int)(ex.rb_r - r_head) <= 0) {
+            ex.rebuilding = 0;
+            ex.front_set = 0;
+            break;
+        }
+        ex.rb_r--;
+    }
+}
+
+/* the run the motion is in or at the end of, running backwards */
+static unsigned revFind(void)
+{
+    unsigned r = ex.rhint;
+    if (r_tail == r_hist) {
+        return SC_NONE;
+    }
+    if ((int)(r - r_hist) < 0) {
+        r = r_hist;
+    }
+    if ((int)(r - r_tail) >= 0) {
+        r = r_tail - 1;
+    }
+    while (r != r_hist && RN(r)->S0 >= ex.s - 1e-12) {
+        r--;
+    }
+    while (r + 1 != r_tail && runEnd(RN(r)) < ex.s - 1e-12) {
+        r++;
+    }
+    if (RN(r)->S0 >= ex.s - 1e-12 || runEnd(RN(r)) < ex.s - 1e-9) {
+        return SC_NONE;
+    }
+    return r;
+}
+
+/* back into run r from its end, or from where the motion is in it */
+static void revEnter(unsigned r, sc_cycle_in const *in)
+{
+    sc_run *R = RN(r);
+    R->entered = 1;
+    ex.run = r;
+    ex.rhint = r;
+    ex.s = mn(ex.s, runEnd(R));
+    if ((int)(r - r_head) < 0) {
+        /* the moves from here on are to run again */
+        r_head = r;
+        p_head = R->p0;
+        m_head = PC(R->p0)->move;
+    }
+    if (replan(in) != 0) {
+        haltHere(R);
+    }
+}
+
+static void revCycle(sc_cycle_in const *in, double t)
+{
+    int k;
+    if (ex.run != SC_NONE) {
+        double cap = softCap(RN(ex.run), in);
+        double hb = revEndTarget(ex.run, in);
+        int again = ex.force
+            || (ex.prof.halt && cap > 0.0)
+            || fabs(cap - ex.cap_planned) > 2e-3 * mx(cap, ex.cap_planned) + 1e-9
+            || (ex.end_bound && hb > ex.hb_planned * (1.0 + 1e-4) + 1e-9)
+            || hb < ex.hb_planned * (1.0 - 1e-6) - 1e-9;
+        if (again && replan(in) != 0) {
+            haltHere(RN(ex.run));
+        }
+    }
+    for (k = 0; k < 10000 && t > 0.0; k++) {
+        if (ex.run == SC_NONE) {
+            /* at rest: back into the run that ends here */
+            unsigned r;
+            if (in->pausing || in->aborting || ex.hr_busy) {
+                break;
+            }
+            r = revFind();
+            if (r == SC_NONE || !revOk(r)) {
+                break;
+            }
+            ex.v = ex.a = 0.0;
+            revEnter(r, in);
+            continue;
+        }
+        sc_run const *R = RN(ex.run);
+        double nt = ex.prof_t + t;
+        if (ex.prof.halt || nt <= ex.prof.T) {
+            double ds;
+            ex.prof_t = mn(nt, ex.prof.T);
+            scProfEval(&ex.prof, ex.prof_t, &ds, &ex.v, &ex.a, &ex.j);
+            ex.s = ex.prof_s0 - ds;
+            if (ex.prof.halt && ex.prof_t >= ex.prof.T) {
+                ex.v = ex.a = ex.j = 0.0;
+            }
+            if (ex.s < R->S0 - 1e-12) {
+                /* a halt ran past the start of the run */
+                if (revOn(ex.run)) {
+                    revEnter(ex.run - 1, in);
+                } else {
+                    sc_print("scurve: stopped %g before the start\n", R->S0 - ex.s);
+                    ex.s = R->S0;
+                    ex.v = ex.a = ex.j = 0.0;
+                    ex.run = SC_NONE;
+                }
+            }
+            break;
+        }
+        t = nt - ex.prof.T;
+        ex.s = ex.prof_s0 - ex.prof.D;
+        ex.v = ex.prof.v1;
+        ex.a = 0.0;
+        if (ex.s > R->S0 + 1e-9) {
+            if (replan(in) != 0) {
+                haltHere(R);
+            }
+            continue;
+        }
+        ex.s = R->S0;
+        if (ex.v <= 0.0 || !revOn(ex.run)) {
+            /* stopped at a knot: on back from rest, if it can */
+            ex.v = ex.j = 0.0;
+            ex.run = SC_NONE;
+            break;
+        }
+        revEnter(ex.run - 1, in);
+    }
+}
+
 void scCycle(sc_cycle_in const *in, sc_cycle_out *out)
 {
     double t = in->dt;
@@ -1355,10 +1657,15 @@ void scCycle(sc_cycle_in const *in, sc_cycle_out *out)
         }
     }
     hbWork(SC_HB_BUDGET);
+    rebuildWork(SC_HB_BUDGET);
+    hrWork(SC_HB_BUDGET);
     spindleRead(in);
 
     int consumed = 0;
-    if (ex.run != SC_NONE && ex.mode != EX_PATH) {
+    if (ex.rev) {
+        revCycle(in, t);
+        consumed = 1;
+    } else if (ex.run != SC_NONE && ex.mode != EX_PATH) {
         consumed = modeStep(in, t, out);
     }
 
@@ -1387,7 +1694,7 @@ void scCycle(sc_cycle_in const *in, sc_cycle_out *out)
             unsigned r;
             for (r = r_head; r != r_tail && runEnd(RN(r)) <= ex.s + 1e-12; r++) {
             }
-            if (r == r_tail || in->pausing || in->aborting) {
+            if (r == r_tail || in->pausing || in->aborting || ex.rebuilding) {
                 break;
             }
             ex.v = 0.0;
@@ -1448,7 +1755,7 @@ void scCycle(sc_cycle_in const *in, sc_cycle_out *out)
     }
 
     locate(in);
-    if (ex.run == SC_NONE && ex.v == 0.0 && !ex.waiting) {
+    if (ex.run == SC_NONE && ex.v == 0.0 && !ex.waiting && !ex.rev) {
         unsigned r;
         for (r = r_head; r != r_tail && runEnd(RN(r)) <= ex.s + 1e-12; r++) {
         }
@@ -1456,7 +1763,9 @@ void scCycle(sc_cycle_in const *in, sc_cycle_out *out)
             finishAll(in);
         }
     }
-    dropDone(in);
+    if (!ex.rev) {
+        dropDone(in);
+    }
 
     /* status */
     out->v = fabs(ex.v);

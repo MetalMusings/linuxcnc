@@ -123,5 +123,8 @@ int scIsMoving(void);
 void scGoal(EmcPose *pos);
 /* joint interpolated moves queued, the one under way included */
 int scJointMoves(void);
+/* run the path backwards over the moves done, or forwards again; only at
+ * rest. Returns 0, or -1 while moving. */
+int scSetReverse(int rev);
 
 #endif

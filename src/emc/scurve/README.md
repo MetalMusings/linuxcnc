@@ -23,10 +23,7 @@ one servo cycle, is taken as `MAX_ACCELERATION / servo period`, which
 gives the trapezoidal profile as the servo sees it. `PLANNER_TYPE` is not
 used by this module.
 
-## Not supported yet
-
-* running the program backwards (reverse run): refused, the motion
-  stays where it is
+## Not tested yet
 
 Spindle at-speed waits, locking indexers and synchronized digital and
 analog outputs (M62-M67) are implemented but not tested yet.
@@ -72,6 +69,15 @@ analog outputs (M62-M67) are implemented but not tested yet.
   non-trivial kinematics) run the joints along their joint space line at
   the joint limits motion gives, stopping before and after; the pose
   reported is the chord between the world poses.
+* Running backwards (AUTO_REVERSE while paused, or a negative adaptive
+  feed) goes back along the moves done, kept as long as there is room in
+  the queue, with the same limits and blends, and stops where it cannot
+  go on back: at an exact stop, a spindle synchronized, joint
+  interpolated or indexer move, or the oldest move kept. Synchronized
+  outputs are not set again on the way back. Before it starts, a pass
+  over the moves kept works out the speeds allowed running back; before
+  it runs forwards again, those allowed from there on are worked out
+  again.
 * `scurve.c`: the planner interface motion calls (`tp.h`).
 
 ## Tests
@@ -79,8 +85,8 @@ analog outputs (M62-M67) are implemented but not tested yet.
     src/emc/scurve/test/run-tests.sh [-v]
 
 runs random tests of the profiles and a simulation of whole programs with
-override changes and pauses, threads, rigid taps against a simulated
-spindle and joint interpolated moves, checking the axis motion by
+override changes and pauses, running back and forwards again, threads,
+rigid taps against a simulated spindle and joint interpolated moves, checking the axis motion by
 differences of positions against the limits. On a running LinuxCNC:
 
     tests/trajectory-bench/run.py -p tp0,tp1,sc

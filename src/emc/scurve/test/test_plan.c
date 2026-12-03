@@ -654,6 +654,111 @@ static void testJoint(int verbose)
     CHECK(fabs(out.pos.tran.x) < 1e-6 && fabs(out.pos.tran.y - 20) < 1e-6, "joint: end");
 }
 
+/* run a program, back over part of it, forwards again to the end: the
+ * motion stays on the path and within the limits all the way */
+static void testReverse(char const *name, int feed, int verbose)
+{
+    EmcPose start;
+    sc_cycle_in in;
+    sc_cycle_out out;
+    lim l;
+    long c;
+    int i, next = 0, phase = 0, stops = 0;
+    double scale = 1.0, dev = 0.0, back = 0.0;
+    EmcPose last, prev;
+    memset(&l, 0, sizeof(l));
+    memset(&start, 0, sizeof(start));
+    scReset(&start);
+    axesInit();
+    last = start;
+    prev = start;
+    spindleIn(&in);
+    long t_rev = 0;
+    for (c = 0; c < 2000000; c++) {
+        if (next < nprog && !scQueueFull()) {
+            cmd const *cm = &prog[next];
+            sc_move_in m;
+            memset(&m, 0, sizeof(m));
+            int bad = cm->arc ? scGeomArc(&m.geom, &last, &cm->end, &cm->center, &cm->normal, cm->turn)
+                : scGeomLine(&m.geom, &last, &cm->end);
+            if (!bad) {
+                m.id = next + 1;
+                m.canon_type = 2;
+                m.indexer_jnum = -1;
+                m.term_cond = cm->term;
+                m.tolerance = cm->tol;
+                m.vel = cm->F;
+                m.ini_maxvel = VMAX;
+                CHECK(scAddMove(&m) == 0, "%s: add %d", name, next);
+                last = cm->end;
+            }
+            next++;
+        }
+        if (feed == 2 && c % 250 == 0) {
+            scale = urand(0.2, 1.8);
+        }
+        in.feed_scale = scale;
+        /* forwards, a feed hold, backwards, a hold, forwards to the end */
+        if (phase == 0 && c == 1500) {
+            phase = 1;
+        }
+        in.pausing = phase == 1 || phase == 3;
+        if ((phase == 1 || phase == 3) && out.v == 0.0 && out.a == 0.0) {
+            CHECK(scSetReverse(phase == 1) == 0, "%s: direction", name);
+            if (phase == 1) {
+                t_rev = c;
+            }
+            phase++;
+        }
+        if (phase == 2 && c - t_rev > 1200 + 400 * (feed == 2)) {
+            phase = 3;
+        }
+        scCycle(&in, &out);
+        if (phase == 2 && out.v == 0.0 && c - t_rev > 5) {
+            stops++;
+        }
+        limStep(&l, &out.pos, VMAX, AMAX, JMAX);
+        if (phase == 2 || phase == 3) {
+            back += hypot(out.pos.tran.x - prev.tran.x, out.pos.tran.y - prev.tran.y);
+        }
+        prev = out.pos;
+        /* on the path: no further from the programmed polyline than its
+         * blend tolerance (only lines in these programs) */
+        {
+            double best = 1e9;
+            EmcPose a = start;
+            for (i = 0; i < nprog; i++) {
+                EmcPose b = prog[i].end;
+                double dx = b.tran.x - a.tran.x, dy = b.tran.y - a.tran.y;
+                double L2 = dx * dx + dy * dy, u = 0;
+                if (L2 > 0) {
+                    u = ((out.pos.tran.x - a.tran.x) * dx + (out.pos.tran.y - a.tran.y) * dy) / L2;
+                }
+                u = fmax(0, fmin(1, u));
+                double ex_ = a.tran.x + u * dx - out.pos.tran.x, ey = a.tran.y + u * dy - out.pos.tran.y;
+                best = fmin(best, sqrt(ex_ * ex_ + ey * ey));
+                a = b;
+            }
+            dev = fmax(dev, best);
+        }
+        if (phase == 4 && next >= nprog && out.done) {
+            break;
+        }
+    }
+    if (verbose) {
+        printf("reverse %-10s feed%d: v %.4f a %.4f j %.4f dev %.4f, %.2f mm back, %d stopped\n",
+                name, feed, l.rv, l.ra, l.rj, dev, back, stops);
+    }
+    CHECK(c < 2000000, "%s: reverse did not finish", name);
+    CHECK(phase == 4, "%s: reverse phase %d", name, phase);
+    CHECK(l.rv <= 1.0 + 1e-6 && l.ra <= 1.0 + 1e-4 && l.rj <= 1.0 + 1e-3,
+            "%s reverse: v %.4f a %.4f j %.4f", name, l.rv, l.ra, l.rj);
+    CHECK(dev < 0.06, "%s reverse: %.4f off the path", name, dev);
+    CHECK(back > 5.0, "%s reverse: only %.3f mm back", name, back);
+    CHECK(fabs(out.pos.tran.x - last.tran.x) < 1e-6 && fabs(out.pos.tran.y - last.tran.y) < 1e-6,
+            "%s reverse: ends off", name);
+}
+
 int main(int argc, char **argv)
 {
     int verbose = argc > 1;
@@ -687,6 +792,14 @@ int main(int argc, char **argv)
     testTap(8, 1.5, 1.0, verbose);
     testTap(15, 1.0, 2.0, verbose);
     testJoint(verbose);
+    for (f = 1; f <= 2; f++) {
+        zigzag();
+        testReverse("zigzag", f, verbose);
+        square();
+        testReverse("square", f, verbose);
+        chords(20, 0.2, 100, 0.01);
+        testReverse("chords", f, verbose);
+    }
     printf("%s: %d failures, %d dio\n", fails ? "FAIL" : "ok", fails, dio_count);
     return fails != 0;
 }
