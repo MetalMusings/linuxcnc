@@ -10,6 +10,9 @@
  *  6 a pause while a thread waits for the index
  *  7 a rigid tap with a spindle that reverses faster than Z can follow
  *  8 blends between long helices take bounded time
+ *  9 a line back over itself keeps its blends within the tolerance
+ * 10 a thread follows a spindle with ripple in its speed without chasing
+ *    it, and one that slows down mid-thread without falling behind
  */
 #include <math.h>
 #include <stdio.h>
@@ -584,6 +587,83 @@ static void testReversal(void)
     }
 }
 
+/* a G33 of pitch 1.5 from Z0 to Z-20 behind a spindle of rps whose speed
+ * ripples by r at 30 and 57 Hz, counted 4000 a revolution, and drops by
+ * drop at rate from Z-8; returns the peak to peak error of Z against the
+ * counted spindle between Z-3 and Z-17 */
+static double threadFollow(double rps, double r, double drop, double rate, lim *l)
+{
+    EmcPose top, bot;
+    sc_move_in m;
+    sc_cycle_in in;
+    sc_cycle_out out;
+    long c;
+    double emin = 1e9, emax = -1e9, base = rps;
+    int synced = 0;
+    memset(&sp, 0, sizeof(sp));
+    sp.cmd = sp.speed = rps;
+    sp.rate = 1e9;
+    sp.at_rev = 1;
+    sp.counts = 4000;
+    memset(&top, 0, sizeof(top));
+    bot = top;
+    bot.tran.z = -20;
+    setup(50, 1000, 20000, &top);
+    memset(&m, 0, sizeof(m));
+    scGeomLine(&m.geom, &top, &bot);
+    m.id = 1;
+    m.indexer_jnum = -1;
+    m.term_cond = TC_TERM_COND_PARABOLIC;
+    m.ini_maxvel = 50;
+    m.sync = TC_SYNC_POSITION;
+    m.uu_per_rev = 1.5;
+    m.atspeed = 1;
+    CHECK(scAddMove(&m) == 0, "add thread");
+    spindleIn(&in);
+    limInit(l, 50, 1000, 20000);
+    memset(&out, 0, sizeof(out));
+    for (c = 0; c < 400000; c++) {
+        double t = c * DT;
+        if (synced && out.pos.tran.z < -8 && drop > 0) {
+            base = fmax(rps * (1 - drop), base - rate * DT);
+        }
+        sp.cmd = sp.speed = base * (1 + r * sin(2 * M_PI * 30 * t) + r * sin(2 * M_PI * 57 * t + 1));
+        spStep();
+        scCycle(&in, &out);
+        limStep(l, &out.pos);
+        if (!sp.index_req && out.pos.tran.z < -0.01) {
+            synced = 1;
+        }
+        if (synced && out.pos.tran.z < -3 && out.pos.tran.z > -17) {
+            double e = out.pos.tran.z + 1.5 * spRevs(0);
+            emin = fmin(emin, e);
+            emax = fmax(emax, e);
+        }
+        if (out.done && c > 10) {
+            return emax - emin;
+        }
+    }
+    return -1;
+}
+
+/* 10: the speed a thread follows is the spindle's over a longer span while
+ * it is steady: over 10 ms the counts of a lathe's encoder and its
+ * spindle's ripple had the motion replan to a new speed every cycle,
+ * 10-17 um peak to peak along the thread on the machine. 3 % ripple here
+ * gave 8.9 um so, 4.0 um now */
+static void testThreadRipple(void)
+{
+    lim l;
+    double e = threadFollow(2.6, 0.03, 0, 0, &l);
+    CHECK(e > 0 && e < 6e-3 && limOk(&l), "thread behind a rippling spindle: %.2f um peak to peak, "
+            "v %.4f a %.4f j %.4f", e * 1e3, l.rv, l.ra, l.rj);
+    /* slowing down 20 % at 100 rev/s^2 the speed is the short span's:
+     * 22 um before, 47 um with the longer span throughout */
+    e = threadFollow(10, 0, 0.2, 100, &l);
+    CHECK(e > 0 && e < 30e-3 && limOk(&l), "thread behind a slowing spindle: %.2f um peak to peak, "
+            "v %.4f a %.4f j %.4f", e * 1e3, l.rv, l.ra, l.rj);
+}
+
 int main(int argc, char **argv)
 {
     int verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
@@ -596,6 +676,7 @@ int main(int argc, char **argv)
     testFastSpindleTap();
     testHelixBlendTime();
     testReversal();
+    testThreadRipple();
     if (verbose || failures) {
         printf("%s: %d failures\n", failures ? "FAIL" : "ok", failures);
     } else {

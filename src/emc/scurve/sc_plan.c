@@ -46,6 +46,12 @@
 /* spindle position samples kept for its speed, and the time they span */
 #define SC_RHIST 256
 #define SC_RSPAN 0.01
+/* and the time they span for the speed a thread follows: the spindle is
+ * steady there, and over the short span the encoder's counts and the
+ * spindle's own ripple would have the motion chase every cycle's estimate
+ * (on a lathe, 4000 counts a revolution at 160 rpm, 10-17 um peak to peak
+ * along a 1.5 mm thread against 5 um over this span) */
+#define SC_RSPAN_STEADY 0.05
 /* position sync: the spindle may be followed this far off, in revolutions,
  * before the tracking is planned again */
 #define SC_SYNC_TOL 5e-4
@@ -151,6 +157,8 @@ static struct {
     double rdel[SC_RHIST];  /* spindle position changes of the past cycles */
     int rd_n, rd_i;
     double vrev;            /* spindle speed, revolutions per second */
+    double vrev_steady;     /* the same over the longer span */
+    double arev_steady;     /* and the acceleration from it */
     double arev;            /* spindle acceleration, revolutions per second squared */
     double trk_tgt0, trk_vt, trk_at; /* the target, its speed and acceleration when the
                                       * tracking was planned */
@@ -1014,6 +1022,37 @@ static void haltHere(sc_run const *R)
 
 /* ------------------------------------------------------------ spindle sync */
 
+/* the spindle speed now from the position changes over the past span
+ * (as many as are kept), and its acceleration from the span before: the
+ * mean is that of half a span ago */
+static double spindleSpeed(double span_t, double dt, double *acc)
+{
+    int n = (int)(span_t / dt + 0.5), k;
+    if (n < 1) {
+        n = 1;
+    }
+    if (n > SC_RHIST / 2) {
+        n = SC_RHIST / 2;
+    }
+    if (n > ex.rd_n) {
+        n = ex.rd_n;
+    }
+    double sum = 0.0, sum0 = 0.0;
+    for (k = 1; k <= n; k++) {
+        sum += ex.rdel[(ex.rd_i + SC_RHIST - k) % SC_RHIST];
+    }
+    double span = n * dt, v = sum / span;
+    *acc = 0.0;
+    if (ex.rd_n >= 2 * n) {
+        for (k = n + 1; k <= 2 * n; k++) {
+            sum0 += ex.rdel[(ex.rd_i + SC_RHIST - k) % SC_RHIST];
+        }
+        *acc = (sum - sum0) / (span * span);
+        v += 0.5 * *acc * span;
+    }
+    return v;
+}
+
 /* read the spindle, while a position synchronized move waits for it or
  * follows it */
 static void spindleRead(sc_cycle_in const *in)
@@ -1050,32 +1089,8 @@ static void spindleRead(sc_cycle_in const *in)
         if (ex.rd_n < SC_RHIST) {
             ex.rd_n++;
         }
-        /* the mean speed over the span, and over the span before it for
-         * the acceleration; the mean is that of half a span ago */
-        int n = (int)(SC_RSPAN / in->dt + 0.5), k;
-        if (n < 1) {
-            n = 1;
-        }
-        if (n > SC_RHIST / 2) {
-            n = SC_RHIST / 2;
-        }
-        if (n > ex.rd_n) {
-            n = ex.rd_n;
-        }
-        double sum = 0.0, sum0 = 0.0;
-        for (k = 1; k <= n; k++) {
-            sum += ex.rdel[(ex.rd_i + SC_RHIST - k) % SC_RHIST];
-        }
-        double span = n * in->dt;
-        ex.vrev = sum / span;
-        ex.arev = 0.0;
-        if (ex.rd_n >= 2 * n) {
-            for (k = n + 1; k <= 2 * n; k++) {
-                sum0 += ex.rdel[(ex.rd_i + SC_RHIST - k) % SC_RHIST];
-            }
-            ex.arev = (sum - sum0) / (span * span);
-            ex.vrev += 0.5 * ex.arev * span;
-        }
+        ex.vrev = spindleSpeed(SC_RSPAN, in->dt, &ex.arev);
+        ex.vrev_steady = spindleSpeed(SC_RSPAN_STEADY, in->dt, &ex.arev_steady);
     }
     ex.revs_prev = ex.have_revs ? ex.revs : r;
     ex.revs = r;
@@ -1117,7 +1132,7 @@ static int syncReady(sc_run const *R, sc_move const *m, sc_cycle_in const *in)
         ex.have_revs = 0;
         ex.rev_skipped = 0;
         ex.rd_n = ex.rd_i = 0;
-        ex.vrev = ex.arev = 0.0;
+        ex.vrev = ex.vrev_steady = ex.arev = ex.arev_steady = 0.0;
         ex.index_wait = 1;
         ex.index_id = m->in.id;
         ex.index_seen = 0;
@@ -1215,7 +1230,14 @@ static int trackCycle(sc_cycle_in const *in, double t, sc_cycle_out *out)
     if (in->aborting) {
         return 0;
     }
-    double tgt = syncTarget(), vt = ex.vrev * ex.sync_upr;
+    /* the speed over the longer span while the spindle is steady, and
+     * over the short one while it changes speed, which the longer one
+     * would follow late */
+    double tgt = syncTarget(), vt = ex.vrev_steady * ex.sync_upr;
+    if (fabs(ex.arev_steady * ex.sync_upr) > SC_SYNC_ATOL * R->A
+            || fabs(ex.vrev - ex.vrev_steady) * fabs(ex.sync_upr) > SC_SYNC_ATOL * R->A * SC_RSPAN_STEADY) {
+        vt = ex.vrev * ex.sync_upr;
+    }
     if (trackOff(R, tgt, 0.0)) {
         /* a synchronized feed is a steady spindle: its acceleration is
          * left out, which keeps the motion from turning back */
