@@ -67,7 +67,7 @@ static void monForget(void)
 static void monStep(sc_cycle_out const *out, double dt)
 {
     sc_vec p;
-    double rv = 0.0, ra = 0.0, rj = 0.0;
+    double rv = 0.0, ra = 0.0, rj = 0.0, bv = 0.0, ba = 0.0, bj = 0.0;
     int i, ax = -1;
     char what = 0;
     if (!mon_ok || dt <= 0.0) {
@@ -102,6 +102,9 @@ static void monStep(sc_cycle_out const *out, double dt)
         if (ax < 0 && (v > 1.0 + 1e-6 || a > 1.0 + 1e-4 || j > 1.0 + 1e-3)) {
             ax = i;
             what = v > 1.0 + 1e-6 ? 'v' : a > 1.0 + 1e-4 ? 'a' : 'j';
+            bv = v;
+            ba = a;
+            bj = j;
         }
     }
     if (rv > mon_v) mon_v = rv;
@@ -113,7 +116,7 @@ static void monStep(sc_cycle_out const *out, double dt)
             rtapi_print_msg(RTAPI_MSG_ERR, "scurvemod: axis %d over its %s limit "
                     "(velocity %.3f, acceleration %.3f, jerk %.3f of it) in move %d\n",
                     ax, what == 'v' ? "velocity" : what == 'a' ? "acceleration" : "jerk",
-                    rv, ra, rj, out->id);
+                    bv, ba, bj, out->id);
             mon_told = 1;
         }
     }
