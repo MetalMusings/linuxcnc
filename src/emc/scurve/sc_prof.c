@@ -1,6 +1,6 @@
 /********************************************************************
 * Description: sc_prof.c
-*   One dimensional jerk limited profiles for the scurve planner.
+*   One dimensional jerk-limited profiles for the scurve planner.
 *
 * License: GPL Version 2
 * System: Linux

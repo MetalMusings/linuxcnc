@@ -1,6 +1,6 @@
 /********************************************************************
 * Description: scurve.c
-*   Jerk limited trajectory planner, loaded with [TRAJ]TPMOD=scurvemod.
+*   Jerk-limited trajectory planner, loaded with [TRAJ]TPMOD=scurvemod.
 *
 *   This file is the planner interface motion calls (tp.h); the planning
 *   is in sc_plan.c, the geometry in sc_geom.c and the one dimensional

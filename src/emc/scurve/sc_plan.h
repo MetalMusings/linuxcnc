@@ -10,7 +10,7 @@
 *
 *   A backward pass keeps, for the start of every run, the highest speed
 *   from which the motion can still stop at the end of the queue. Each
-*   run is planned as one jerk limited profile from its start speed to
+*   run is planned as one jerk-limited profile from its start speed to
 *   the speed planned for its end, and the per cycle executor only
 *   follows that profile. A change of feed override, a pause or a move
 *   added at the end replans the rest of the run from the state the

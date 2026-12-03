@@ -1,6 +1,6 @@
 /********************************************************************
 * Description: sc_prof.h
-*   One dimensional jerk limited profiles for the scurve planner.
+*   One dimensional jerk-limited profiles for the scurve planner.
 *
 *   A profile is a list of phases of constant jerk. Every profile the
 *   planner builds starts from a known speed and acceleration and ends

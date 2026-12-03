@@ -1,6 +1,6 @@
 # S-curve acceleration for LinuxCNC (branch `scurve`)
 
-This fork adds `scurvemod`, a jerk limited trajectory planner, loaded in
+This fork adds `scurvemod`, a jerk-limited trajectory planner, loaded in
 place of the standard one. Acceleration ramps up and down smoothly (an
 S-curve speed profile) instead of switching on and off, which shakes the
 machine less. Every axis stays within its velocity, acceleration and jerk
