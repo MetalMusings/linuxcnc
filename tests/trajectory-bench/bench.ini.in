@@ -4,6 +4,7 @@ MACHINE = trajectory-bench
 DEBUG = 0
 
 [DISPLAY]
+MAX_FEED_OVERRIDE = 2.0
 DISPLAY = @BENCHDIR@/bench-ui.py
 
 [TASK]

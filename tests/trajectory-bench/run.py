@@ -35,8 +35,9 @@ def programs():
                       os.path.join(HERE, "programs", f[:-4] + ".json")))
 
 
-def run_one(planner, prog, work, override):
-    d = os.path.join(work, "%s-%s-%g" % (planner, prog, override))
+def run_one(planner, prog, work, override, events=""):
+    d = os.path.join(work, "%s-%s-%g%s" % (planner, prog, override,
+                                         "-ev" if events else ""))
     os.makedirs(d, exist_ok=True)
     # a position saved by an earlier run would start the machine there
     for f in ("position.txt", "sim.var", "sim.var.bak", "samples.txt"):
@@ -57,6 +58,7 @@ def run_one(planner, prog, work, override):
     env["BENCH_NGC"] = os.path.join(HERE, "programs", prog + ".ngc")
     env["BENCH_OUT"] = out
     env["BENCH_OVERRIDE"] = "%g" % override
+    env["BENCH_EVENTS"] = events
     with open(os.path.join(d, "log.txt"), "w") as log:
         rc = subprocess.call(["linuxcnc", "bench.ini"], cwd=d, env=env,
                              stdout=log, stderr=subprocess.STDOUT, timeout=900)
@@ -93,6 +95,8 @@ def main():
     ap.add_argument("-o", "--override", type=float, default=1.0)
     ap.add_argument("-w", "--work", default="/tmp/trajectory-bench")
     ap.add_argument("-j", "--json", default="")
+    ap.add_argument("-e", "--events", default="",
+                    help='e.g. "0.5:pause,1.5:resume,2:feed:0.3,3:abort"')
     a = ap.parse_args()
     progs = a.programs.split(",") if a.programs else programs()
     results = {}
@@ -100,7 +104,9 @@ def main():
         "plan", "program", "time s", "v/V", "a/A", "j/J", "j99.9", "dev mm", "tol", "verdict"))
     for prog in progs:
         for p in a.planners.split(","):
-            r = run_one(p, prog, a.work, a.override)
+            r = run_one(p, prog, a.work, a.override, a.events)
+            if "abort" in a.events and ":run" not in a.events and "end" in r:
+                r["end"] = 0.0  # stopped short on purpose
             results["%s/%s" % (p, prog)] = r
             if "error" in r:
                 print("%-6s %-14s %s" % (p, prog, r["error"]))

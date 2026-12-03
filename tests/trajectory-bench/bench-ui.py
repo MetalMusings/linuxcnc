@@ -4,6 +4,8 @@
 #   BENCH_NGC      program to run
 #   BENCH_OUT      where the samples go
 #   BENCH_OVERRIDE feed override, default 1
+#   BENCH_EVENTS   things to do while it runs, seconds after the start:
+#                  "0.5:pause,1.5:resume,2:feed:0.3,3:abort,4:run,5:step"
 import os
 import subprocess
 import sys
@@ -14,6 +16,11 @@ import linuxcnc
 ngc = os.environ["BENCH_NGC"]
 out = os.environ["BENCH_OUT"]
 override = float(os.environ.get("BENCH_OVERRIDE", "1"))
+events = []
+for ev in filter(None, os.environ.get("BENCH_EVENTS", "").split(",")):
+    f = ev.split(":")
+    events.append((float(f[0]), f[1], f[2:]))
+events.sort()
 
 c = linuxcnc.command()
 s = linuxcnc.stat()
@@ -53,7 +60,30 @@ time.sleep(0.2)
 sampler = subprocess.Popen(["halsampler"], stdout=open(out, "w"))
 time.sleep(0.2)
 c.auto(linuxcnc.AUTO_RUN, 0)
+t_start = time.time()
 wait(lambda: s.interp_state != linuxcnc.INTERP_IDLE, 5.0)
+for at, what, args in events:
+    while time.time() - t_start < at:
+        time.sleep(0.002)
+    if what == "pause":
+        c.auto(linuxcnc.AUTO_PAUSE)
+    elif what == "resume":
+        c.auto(linuxcnc.AUTO_RESUME)
+    elif what == "feed":
+        c.feedrate(float(args[0]))
+    elif what == "abort":
+        c.abort()
+    elif what == "run":
+        # again from the start, once it is idle
+        wait(lambda: s.interp_state == linuxcnc.INTERP_IDLE and s.inpos, 10.0)
+        c.mode(linuxcnc.MODE_AUTO)
+        wait(lambda: s.task_mode == linuxcnc.MODE_AUTO)
+        c.auto(linuxcnc.AUTO_RUN, 0)
+        wait(lambda: s.interp_state != linuxcnc.INTERP_IDLE, 5.0)
+    elif what == "step":
+        c.auto(linuxcnc.AUTO_STEP)
+    else:
+        fail("unknown event " + what)
 ok = wait(lambda: s.interp_state == linuxcnc.INTERP_IDLE and s.queue == 0
           and s.inpos, 600.0)
 time.sleep(0.3)
