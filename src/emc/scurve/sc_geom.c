@@ -377,31 +377,122 @@ static double segDist2(double const *p, double const *a, double const *b, int ba
 #define SC_DEV_SAMPLES 16
 #define SC_DEV_PATH 24
 
+/* a leg of the corner a blend replaces, for distances to it: a segment,
+ * a planar arc measured exactly, or else (helices, spirals) a polyline
+ * fine enough that its chords stay well inside any tolerance */
+typedef struct {
+    int kind;               /* 0 polyline, 1 planar arc */
+    int n;
+    double sag;             /* how far the curve can be from its chords */
+    sc_vec pts[SC_DEV_PATH + 1];
+    /* planar arc */
+    double c[3], ex[3], ey[3], ez[3], r, phi0, span;
+} sc_leg;
+
+static int planarArc(sc_geom const *g)
+{
+    double h = sqrt(g->rHelix.x * g->rHelix.x + g->rHelix.y * g->rHelix.y
+            + g->rHelix.z * g->rHelix.z);
+    return g->type == SC_ARC && fabs(g->spiral) <= 1e-9 * (1.0 + g->radius) && h <= 1e-9;
+}
+
+static void legInit(sc_leg *l, sc_geom const *g, double u0, double u1, int base)
+{
+    int k;
+    if (planarArc(g) && base == 0) {
+        double const *rt = &g->rTan.x, *rp = &g->rPerp.x;
+        double r = g->radius;
+        l->kind = 1;
+        l->r = r;
+        l->c[0] = g->center.x;
+        l->c[1] = g->center.y;
+        l->c[2] = g->center.z;
+        for (k = 0; k < 3; k++) {
+            l->ex[k] = rt[k] / r;
+            l->ey[k] = rp[k] / r;
+        }
+        l->ez[0] = l->ex[1] * l->ey[2] - l->ex[2] * l->ey[1];
+        l->ez[1] = l->ex[2] * l->ey[0] - l->ex[0] * l->ey[2];
+        l->ez[2] = l->ex[0] * l->ey[1] - l->ex[1] * l->ey[0];
+        l->phi0 = g->angle * u0 / g->L;
+        l->span = g->angle * (u1 - u0) / g->L;
+        l->n = 1;
+        scGeomEval(g, u0, &l->pts[0], 0, 0);
+        scGeomEval(g, u1, &l->pts[1], 0, 0);
+        return;
+    }
+    l->kind = 0;
+    l->n = g->type == SC_LINE ? 1 : SC_DEV_PATH;
+    l->sag = 0.0;
+    if (g->type == SC_ARC) {
+        /* a chord of length c of a curve of curvature at most k stays
+         * within k c^2 / 8 of it; a helix curves less than its circle */
+        double rmin = g->radius + mn(0.0, g->spiral);
+        double c = (u1 - u0) / l->n;
+        l->sag = rmin > SC_TINY ? c * c / (8.0 * rmin) : c;
+    }
+    for (k = 0; k <= l->n; k++) {
+        scGeomEval(g, u0 + (u1 - u0) * k / l->n, &l->pts[k], 0, 0);
+    }
+}
+
+static double ptDist2(double const *p, double const *a, int base)
+{
+    double d2 = 0.0;
+    int i;
+    for (i = 0; i < 3; i++) {
+        double e = p[base + i] - a[base + i];
+        d2 += e * e;
+    }
+    return d2;
+}
+
+static double legDist2(sc_leg const *l, double const *p, int base)
+{
+    double best = SC_BIG;
+    int m;
+    if (l->kind == 1) {
+        double q[3], x = 0.0, y = 0.0, z = 0.0;
+        for (m = 0; m < 3; m++) {
+            q[m] = p[m] - l->c[m];
+            x += q[m] * l->ex[m];
+            y += q[m] * l->ey[m];
+            z += q[m] * l->ez[m];
+        }
+        double d = atan2(y, x) - l->phi0;
+        d -= 2.0 * M_PI * floor(d / (2.0 * M_PI));
+        if (l->span >= 2.0 * M_PI || d <= l->span) {
+            /* the nearest point of the circle is on the leg */
+            double e = sqrt(x * x + y * y) - l->r;
+            return e * e + z * z;
+        }
+        return mn(ptDist2(p, l->pts[0].v, 0), ptDist2(p, l->pts[1].v, 0));
+    }
+    for (m = 0; m < l->n; m++) {
+        best = mn(best, segDist2(p, l->pts[m].v, l->pts[m + 1].v, base));
+    }
+    if (l->sag > 0.0) {
+        /* never less than the true distance */
+        best = sqrt(best) + l->sag;
+        best *= best;
+    }
+    return best;
+}
+
 double scBlendDeviation(sc_geom const *q, sc_geom const *a, double ua,
         sc_geom const *b, double ub)
 {
-    sc_vec path[2 * SC_DEV_PATH + 1];
+    static sc_leg la, lb;
     int base = toleranceAxes(a, b);
-    int k, m, n = 0;
+    int k;
     double worst = 0.0;
-    /* the replaced corner as a polyline: arcs are sampled finely enough
-     * that their chords stay well inside any tolerance a blend uses */
-    int na = a->type == SC_LINE ? 1 : SC_DEV_PATH;
-    int nb = b->type == SC_LINE ? 1 : SC_DEV_PATH;
-    for (k = 0; k <= na; k++) {
-        scGeomEval(a, ua + (a->L - ua) * k / na, &path[n++], 0, 0);
-    }
-    for (k = 1; k <= nb; k++) {
-        scGeomEval(b, ub * k / nb, &path[n++], 0, 0);
-    }
+    legInit(&la, a, ua, a->L, base);
+    legInit(&lb, b, 0.0, ub, base);
     for (k = 1; k < SC_DEV_SAMPLES; k++) {
         sc_vec p;
-        double best = SC_BIG;
         scGeomEval(q, q->L * k / SC_DEV_SAMPLES, &p, 0, 0);
-        for (m = 0; m + 1 < n; m++) {
-            best = mn(best, segDist2(p.v, path[m].v, path[m + 1].v, base));
-        }
-        worst = mx(worst, best);
+        double d2 = mn(legDist2(&la, p.v, base), legDist2(&lb, p.v, base));
+        worst = mx(worst, d2);
     }
     return sqrt(worst);
 }

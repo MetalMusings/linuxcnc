@@ -377,20 +377,35 @@ static double blendLength(sc_move const *pm, sc_move const *m, double hmax)
     if (d <= tol) {
         return hmax;
     }
-    if (pm->in.geom.type == SC_LINE && m->in.geom.type == SC_LINE) {
-        /* between two lines the blend scales with its length */
-        double h = hmax * tol / d;
-        if (blendDev(pm, m, h) <= tol * 1.0001) {
+    /* regula falsi (Illinois) on d(h) - tol from d(0) = 0: between two
+     * lines d is linear in h and the first step lands; it stops at any
+     * blend from 97 % of the tolerance up */
+    double lo = 0.0, hi = hmax, flo = -tol, fhi = d - tol;
+    int side = 0;
+    for (k = 0; k < 12; k++) {
+        double h = (lo * fhi - hi * flo) / (fhi - flo);
+        if (!(h > lo && h < hi)) {
+            h = 0.5 * (lo + hi);
+        }
+        double dh = blendDev(pm, m, h);
+        if (dh <= tol * 1.0001 && dh >= 0.97 * tol) {
             return h;
         }
-    }
-    double lo = 0.0, hi = hmax;
-    for (k = 0; k < 9; k++) {
-        double mid = 0.5 * (lo + hi);
-        if (blendDev(pm, m, mid) <= tol) {
-            lo = mid;
+        double f = dh - tol;
+        if (f > 0.0) {
+            hi = h;
+            fhi = f;
+            if (side == 1) {
+                flo *= 0.5;
+            }
+            side = 1;
         } else {
-            hi = mid;
+            lo = h;
+            flo = f;
+            if (side == -1) {
+                fhi *= 0.5;
+            }
+            side = -1;
         }
     }
     return lo;
