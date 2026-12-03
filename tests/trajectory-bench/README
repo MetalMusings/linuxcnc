@@ -14,8 +14,14 @@ position. It is not a runtests test: it takes minutes and reports numbers.
     tests/trajectory-bench/run.py -p sc -g square \
         -e "0.4:pause,1.0:resume,1.3:feed:0.3,2:abort,3:run,4:step"
 
+    tests/trajectory-bench/run.py -p sc,tp1 -s 0.25:0.2:1.8
+
 -e does those things at those seconds after the start; after an abort
-without a run the end position is not checked.
+without a run the end position is not checked. -s PERIOD:MIN:MAX[:SEED]
+sets a random feed override from MIN to MAX every PERIOD seconds, the
+same steps for every planner and program for one seed (default 1); a MIN
+of 0 holds the feed now and then. Feed steps after the program has
+finished are dropped.
 
 Planners are defined in run.py: tp0 and tp1 are tpmod with PLANNER_TYPE 0
 and 1, sc is scurvemod. Limits are 200 mm/s, 2000 mm/s^2 and 50000 mm/s^3 on every axis.

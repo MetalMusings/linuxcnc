@@ -5,7 +5,8 @@
 #   BENCH_OUT      where the samples go
 #   BENCH_OVERRIDE feed override, default 1
 #   BENCH_EVENTS   things to do while it runs, seconds after the start:
-#                  "0.5:pause,1.5:resume,2:feed:0.3,3:abort,4:run,5:step"
+#                  "0.5:pause,1.5:resume,2:feed:0.3,3:abort,4:run,5:step";
+#                  feed steps after the program has finished are dropped
 import os
 import subprocess
 import sys
@@ -62,9 +63,22 @@ time.sleep(0.2)
 c.auto(linuxcnc.AUTO_RUN, 0)
 t_start = time.time()
 wait(lambda: s.interp_state != linuxcnc.INTERP_IDLE, 5.0)
+
+
+def finished():
+    s.poll()
+    return s.interp_state == linuxcnc.INTERP_IDLE and s.queue == 0 and s.inpos
+
+
 for at, what, args in events:
+    # feed steps past the end of the program are dropped, the others
+    # (a run after an abort) waited for
     while time.time() - t_start < at:
+        if what == "feed" and finished():
+            break
         time.sleep(0.002)
+    if what == "feed" and time.time() - t_start < at:
+        continue
     if what == "pause":
         c.auto(linuxcnc.AUTO_PAUSE)
     elif what == "resume":

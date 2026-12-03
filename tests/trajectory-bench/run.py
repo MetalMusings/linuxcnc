@@ -7,6 +7,7 @@ LinuxCNC and check the sampled motion against the limits and the path.
 Run from a run-in-place tree, with scripts/rip-environment sourced."""
 import argparse
 import json
+import random
 import os
 import subprocess
 import sys
@@ -71,6 +72,20 @@ def run_one(planner, prog, work, override, events=""):
         return {"error": "%s (%s)" % (e, d)}
 
 
+def override_steps(spec, length=120.0):
+    """feed override events: a new random override every period seconds,
+    the same ones for every planner and program for a given seed"""
+    f = spec.split(":")
+    period, lo, hi = float(f[0]), float(f[1]), float(f[2])
+    rng = random.Random(int(f[3]) if len(f) > 3 else 1)
+    ev = []
+    t = period
+    while t < length:
+        ev.append("%.3f:feed:%.3f" % (t, rng.uniform(lo, hi)))
+        t += period
+    return ",".join(ev)
+
+
 def verdict(r):
     if "error" in r:
         return "ERROR"
@@ -95,10 +110,15 @@ def main():
     ap.add_argument("-o", "--override", type=float, default=1.0)
     ap.add_argument("-w", "--work", default="/tmp/trajectory-bench")
     ap.add_argument("-j", "--json", default="")
+    ap.add_argument("-s", "--steps", default="",
+                    help="random feed override steps PERIOD:MIN:MAX[:SEED], "
+                    "e.g. 0.25:0.2:1.8 for a new override every 0.25 s")
     ap.add_argument("-e", "--events", default="",
                     help='e.g. "0.5:pause,1.5:resume,2:feed:0.3,3:abort"')
     a = ap.parse_args()
     progs = a.programs.split(",") if a.programs else programs()
+    if a.steps:
+        a.events = ",".join(filter(None, [a.events, override_steps(a.steps)]))
     results = {}
     print("%-6s %-14s %8s %6s %6s %7s %6s %8s %8s  %s" % (
         "plan", "program", "time s", "v/V", "a/A", "j/J", "j99.9", "dev mm", "tol", "verdict"))
