@@ -1,0 +1,906 @@
+/********************************************************************
+* Description: sc_plan.c
+*   Queue and per cycle executor of the scurve planner.
+*
+* License: GPL Version 2
+* System: Linux
+********************************************************************/
+#ifdef RTAPI
+#include <rtapi.h>
+#include <rtapi_math.h>
+#include <rtapi_string.h>
+#define sc_print(...) rtapi_print_msg(RTAPI_MSG_ERR, __VA_ARGS__)
+#else
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#define sc_print(...) fprintf(stderr, __VA_ARGS__)
+#endif
+#include "sc_plan.h"
+
+/* queue sizes: a move is at most a blend in SC_BLEND_PARTS pieces and
+ * its own piece */
+#define SC_MOVES 2048
+#define SC_BLEND_PARTS 4
+#define SC_PIECES (SC_MOVES * (SC_BLEND_PARTS + 1) + 8)
+#define SC_RUNS SC_PIECES
+#define SC_FULL_MARGIN 60
+/* runs ahead the requested feed is looked at */
+#define SC_WINDOW 24
+/* runs the backward pass updates per cycle at most */
+#define SC_HB_BUDGET 256
+/* blends take this share of the tolerance */
+#define SC_TOL_SHARE 0.95
+/* a run takes a piece whose limits are no lower than these shares of
+ * its own, or whose cap is higher only over a short stretch */
+#define SC_JOIN_V 0.85
+#define SC_JOIN_AJ 0.7
+
+#define SC_BIG 1e30
+#define SC_NONE 0xffffffffu
+
+typedef struct {
+    sc_move_in in;
+    double h_in, h_out;     /* blend lengths taken from its start and end */
+    sc_geom blend;          /* the blend with the move before, if h_in > 0 */
+    unsigned first;         /* its first piece */
+    unsigned own;           /* the piece of its own geometry */
+    int dio_done;
+} sc_move;
+
+typedef struct {
+    unsigned move;
+    sc_geom const *geom;
+    double u0;              /* parameter of geom at the start of the piece */
+    double S0, L;           /* where it starts along the path, and its length */
+    double V;               /* speed cap */
+    double F;               /* requested feed at 100 % */
+    double vls;             /* max velocity slider share, 0 for none */
+    sc_bounds b;
+    unsigned run;
+} sc_piece;
+
+typedef struct {
+    unsigned p0, p1;        /* first and last piece */
+    double S0, D;
+    double V, A, J;
+    double F, vls;
+    int sync;
+    double upr;
+    int stop_in;            /* the motion stops at its start */
+    double Hb;              /* highest speed at its start that still stops in time */
+    double excess;          /* length at its end above its cap */
+    int entered;
+} sc_run;
+
+static sc_move moves[SC_MOVES];
+static sc_piece pieces[SC_PIECES];
+static sc_run runs[SC_RUNS];
+static unsigned m_head, m_tail, p_head, p_tail, r_head, r_tail;
+static sc_axlim axl;
+static double max_scale = 1.0;
+static EmcPose goal;
+static unsigned hb_from = SC_NONE;
+
+#define MV(i) (&moves[(i) % SC_MOVES])
+#define PC(i) (&pieces[(i) % SC_PIECES])
+#define RN(i) (&runs[(i) % SC_RUNS])
+
+static struct {
+    double s, v, a, j;
+    unsigned run;           /* SC_NONE: idle at s */
+    unsigned piece;
+    unsigned cur_move;
+    sc_prof prof;
+    double prof_s0, prof_t;
+    double cap_planned;     /* requested speed the profile was planned for */
+    double hb_planned;      /* speed allowed at the end of the run then */
+    int end_bound;          /* that speed or the end of the queue bound it */
+    int force;              /* the run changed under the profile */
+    int waiting;            /* held at the start of a run */
+} ex;
+
+static double mn(double a, double b)
+{
+    return b < a ? b : a;
+}
+
+static double mx(double a, double b)
+{
+    return b > a ? b : a;
+}
+
+/* ------------------------------------------------------------ queue */
+
+static double runEnd(sc_run const *r)
+{
+    return r->S0 + r->D;
+}
+
+static double pieceEnd(sc_piece const *p)
+{
+    return p->S0 + p->L;
+}
+
+static double knotCap(unsigned r)
+{
+    sc_run const *R = RN(r);
+    if (R->stop_in) {
+        return 0.0;
+    }
+    if (r != r_head) {
+        return mn(R->V, RN(r - 1)->V);
+    }
+    return R->V;
+}
+
+static double hbNext(unsigned r)
+{
+    return r + 1 == r_tail ? 0.0 : RN(r + 1)->Hb;
+}
+
+static double hbCompute(unsigned r)
+{
+    sc_run const *R = RN(r);
+    return mn(knotCap(r), scReachUp(hbNext(r), R->D, R->A, R->J));
+}
+
+/* the backward pass: raise the speeds allowed at the run starts from
+ * hb_from back, until one does not change. They only ever rise as moves
+ * are added, so ones not yet raised are safe to plan with. */
+static void hbWork(int budget)
+{
+    while (hb_from != SC_NONE && budget-- > 0) {
+        unsigned r = hb_from;
+        if ((int)(r - r_head) < 0 || r >= r_tail) {
+            hb_from = SC_NONE;
+            break;
+        }
+        double h = hbCompute(r);
+        if (h <= RN(r)->Hb * (1.0 + 1e-12)) {
+            hb_from = SC_NONE;
+            break;
+        }
+        RN(r)->Hb = h;
+        hb_from = r == r_head ? SC_NONE : r - 1;
+    }
+}
+
+void scReset(EmcPose const *pos)
+{
+    m_head = m_tail = p_head = p_tail = r_head = r_tail = 0;
+    hb_from = SC_NONE;
+    memset(&ex, 0, sizeof(ex));
+    ex.run = SC_NONE;
+    ex.piece = SC_NONE;
+    ex.cur_move = SC_NONE;
+    goal = *pos;
+}
+
+void scSetAxisLimits(sc_axlim const *ax)
+{
+    axl = *ax;
+}
+
+void scSetMaxFeedScale(double scale)
+{
+    max_scale = scale > 0.0 ? scale : 1.0;
+}
+
+int scQueueFull(void)
+{
+    return (int)(m_tail - m_head) >= SC_MOVES - SC_FULL_MARGIN;
+}
+
+int scDepth(void)
+{
+    return (int)(m_tail - m_head);
+}
+
+int scIsMoving(void)
+{
+    return ex.v > 0.0;
+}
+
+void scGoal(EmcPose *pos)
+{
+    *pos = goal;
+}
+
+/* ------------------------------------------------------------ adding */
+
+static double pieceCap(sc_move_in const *in, sc_bounds const *b)
+{
+    double V = mn(scSpeedCap(&axl, b), in->ini_maxvel > 0.0 ? in->ini_maxvel : SC_BIG);
+    if (in->sync == TC_SYNC_NONE && in->vel > 0.0) {
+        V = mn(V, in->vel * max_scale);
+    }
+    return V;
+}
+
+static unsigned newPiece(unsigned mi, sc_geom const *g, double u0, double L, double S0,
+        sc_move_in const *a, sc_move_in const *b)
+{
+    sc_piece *p = PC(p_tail);
+    p->move = mi;
+    p->geom = g;
+    p->u0 = u0;
+    p->L = L;
+    p->S0 = S0;
+    scGeomBounds(g, u0, u0 + L, &p->b);
+    p->V = pieceCap(a, &p->b);
+    p->F = a->vel;
+    p->vls = a->vlimit_scale;
+    if (b) {
+        p->V = mn(p->V, pieceCap(b, &p->b));
+        p->F = mn(p->F, b->vel);
+        if (b->vlimit_scale > 0.0 && (p->vls <= 0.0 || b->vlimit_scale < p->vls)) {
+            p->vls = b->vlimit_scale;
+        }
+    }
+    return p_tail++;
+}
+
+static void runLimitsOf(sc_piece const *p, double V, double *A, double *J)
+{
+    scTangentLimits(&axl, &p->b, V, A, J);
+}
+
+static void newRun(unsigned pi, int stop_in)
+{
+    sc_piece *p = PC(pi);
+    sc_run *R = RN(r_tail);
+    sc_move const *m = MV(p->move);
+    memset(R, 0, sizeof(*R));
+    R->p0 = R->p1 = pi;
+    R->S0 = p->S0;
+    R->D = p->L;
+    R->V = p->V;
+    runLimitsOf(p, R->V, &R->A, &R->J);
+    R->F = p->F;
+    R->vls = p->vls;
+    R->sync = m->in.sync;
+    R->upr = m->in.uu_per_rev;
+    R->stop_in = stop_in;
+    R->Hb = 0.0;
+    p->run = r_tail;
+    r_tail++;
+}
+
+/* try to take piece pi into the last run */
+static int joinRun(unsigned pi)
+{
+    if (r_tail == r_head) {
+        return 0;
+    }
+    sc_run *R = RN(r_tail - 1);
+    sc_piece *p = PC(pi);
+    sc_move const *m = MV(p->move);
+    if (R->entered || R->sync != m->in.sync || R->upr != m->in.uu_per_rev) {
+        return 0;
+    }
+    double V = mn(R->V, p->V);
+    double A, J;
+    runLimitsOf(p, V, &A, &J);
+    if (A < SC_JOIN_AJ * R->A || J < SC_JOIN_AJ * R->J) {
+        return 0;
+    }
+    int excess = p->V > R->V / SC_JOIN_V;
+    if (p->V < SC_JOIN_V * R->V) {
+        return 0;
+    }
+    if (excess) {
+        /* a higher cap only pays off over a stretch long enough to speed
+         * up into */
+        double l = 2.0 * scRamp(R->V, 0.0, R->V / SC_JOIN_V, mn(A, R->A), mn(J, R->J), 0);
+        if (R->excess + p->L > l) {
+            return 0;
+        }
+        R->excess += p->L;
+    } else {
+        R->excess = 0.0;
+    }
+    R->V = V;
+    R->A = mn(R->A, A);
+    R->J = mn(R->J, J);
+    R->F = mn(R->F, p->F);
+    if (p->vls > 0.0 && (R->vls <= 0.0 || p->vls < R->vls)) {
+        R->vls = p->vls;
+    }
+    R->D += p->L;
+    R->p1 = pi;
+    p->run = r_tail - 1;
+    return 1;
+}
+
+static void placePiece(unsigned pi, int stop_in, int may_join)
+{
+    if (stop_in || !may_join || !joinRun(pi)) {
+        newRun(pi, stop_in);
+    }
+}
+
+enum { J_STOP, J_STRAIGHT, J_BLEND };
+
+static double tangentAngle(sc_geom const *a, sc_geom const *b)
+{
+    sc_vec da, db;
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    int i;
+    scGeomEval(a, a->L, 0, &da, 0);
+    scGeomEval(b, 0.0, 0, &db, 0);
+    for (i = 0; i < SC_NAX; i++) {
+        dot += da.v[i] * db.v[i];
+        na += da.v[i] * da.v[i];
+        nb += db.v[i] * db.v[i];
+    }
+    if (na <= 0.0 || nb <= 0.0) {
+        return M_PI;
+    }
+    double c = dot / sqrt(na * nb);
+    return acos(mx(-1.0, mn(1.0, c)));
+}
+
+static void blendGeom(sc_move const *pm, sc_move const *m, double h, sc_geom *q)
+{
+    sc_vec p0, d0, dd0, p1, d1, dd1;
+    scGeomEval(&pm->in.geom, pm->in.geom.L - h, &p0, &d0, &dd0);
+    scGeomEval(&m->in.geom, h, &p1, &d1, &dd1);
+    scGeomQuintic(q, 2.0 * h, &p0, &d0, &dd0, &p1, &d1, &dd1);
+}
+
+static double blendDev(sc_move const *pm, sc_move const *m, double h)
+{
+    sc_geom q;
+    blendGeom(pm, m, h, &q);
+    return scBlendDeviation(&q, &pm->in.geom, pm->in.geom.L - h, &m->in.geom, h);
+}
+
+/* the longest blend within the tolerance, no longer than hmax */
+static double blendLength(sc_move const *pm, sc_move const *m, double hmax)
+{
+    double tol = SC_TOL_SHARE * pm->in.tolerance;
+    int k;
+    if (hmax <= 0.0) {
+        return 0.0;
+    }
+    if (pm->in.tolerance <= 0.0) {
+        return hmax;
+    }
+    double d = blendDev(pm, m, hmax);
+    if (d <= tol) {
+        return hmax;
+    }
+    if (pm->in.geom.type == SC_LINE && m->in.geom.type == SC_LINE) {
+        /* between two lines the blend scales with its length */
+        double h = hmax * tol / d;
+        if (blendDev(pm, m, h) <= tol * 1.0001) {
+            return h;
+        }
+    }
+    double lo = 0.0, hi = hmax;
+    for (k = 0; k < 14; k++) {
+        double mid = 0.5 * (lo + hi);
+        if (blendDev(pm, m, mid) <= tol) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+/* everything the add below changes, to put back if it does not hold */
+static struct {
+    unsigned p_tail, r_tail;
+    int have_run;
+    sc_run run;
+    int have_piece;
+    sc_piece piece;
+    double h_out;
+} sv;
+
+static void save(sc_move const *pm)
+{
+    sv.p_tail = p_tail;
+    sv.r_tail = r_tail;
+    sv.have_run = r_tail != r_head;
+    if (sv.have_run) {
+        sv.run = *RN(r_tail - 1);
+    }
+    sv.have_piece = pm != 0;
+    if (pm) {
+        sv.piece = *PC(pm->own);
+        sv.h_out = pm->h_out;
+    }
+}
+
+static void restore(sc_move *pm)
+{
+    p_tail = sv.p_tail;
+    r_tail = sv.r_tail;
+    if (sv.have_run) {
+        *RN(r_tail - 1) = sv.run;
+    }
+    if (pm) {
+        *PC(pm->own) = sv.piece;
+        pm->h_out = sv.h_out;
+    }
+}
+
+/* lay out move m after pm with the given junction; 0 if it holds */
+static int layOut(unsigned mi, sc_move *pm, int junction, double h, int may_join)
+{
+    sc_move *m = MV(mi);
+    unsigned lr = r_tail != r_head ? r_tail - 1 : SC_NONE;
+    double hb_old = lr != SC_NONE ? RN(lr)->Hb : 0.0;
+    double S;
+    save(pm);
+    if (p_tail != p_head) {
+        sc_piece *last = PC(p_tail - 1);
+        if (junction == J_BLEND) {
+            last->L -= h;
+            RN(last->run)->D -= h;
+            pm->h_out = h;
+        }
+        S = pieceEnd(last);
+    } else {
+        S = ex.s;
+    }
+    m->h_in = junction == J_BLEND ? h : 0.0;
+    m->first = p_tail;
+    if (junction == J_BLEND) {
+        int k;
+        blendGeom(pm, m, h, &m->blend);
+        for (k = 0; k < SC_BLEND_PARTS; k++) {
+            double L = m->blend.L / SC_BLEND_PARTS;
+            unsigned pi = newPiece(mi, &m->blend, k * L, L, S, &pm->in, &m->in);
+            S += L;
+            placePiece(pi, 0, may_join || k > 0);
+        }
+    }
+    m->own = newPiece(mi, &m->in.geom, m->h_in, m->in.geom.L - m->h_in, S, &m->in, 0);
+    placePiece(m->own, junction == J_STOP, may_join || junction == J_BLEND);
+
+    /* the speeds allowed at the new run starts, and at the old last one */
+    unsigned r;
+    unsigned from = lr != SC_NONE ? lr : r_head;
+    for (r = r_tail - 1;; r--) {
+        RN(r)->Hb = hbCompute(r);
+        if (r == from) {
+            break;
+        }
+    }
+    if (lr != SC_NONE) {
+        /* the plans made assume the speed at its start does not drop */
+        if (RN(lr)->Hb < hb_old * (1.0 - 1e-9) - 1e-12) {
+            restore(pm);
+            return -1;
+        }
+        if (ex.run == lr && junction == J_BLEND) {
+            /* the motion is in it: it has to make the new end */
+            sc_run const *R = RN(lr);
+            double vlow = scReachDown(ex.v, ex.a, R->S0 + R->D - ex.s, R->A, R->J);
+            if (vlow < 0.0 || vlow > hbNext(lr) * (1.0 + 1e-9) + 1e-12) {
+                restore(pm);
+                return -1;
+            }
+            ex.force = 1;
+        }
+        if (lr != r_head) {
+            hb_from = lr - 1;
+        }
+    }
+    return 0;
+}
+
+int scAddMove(sc_move_in const *in)
+{
+    if (scQueueFull()) {
+        return -1;
+    }
+    unsigned mi = m_tail;
+    sc_move *m = MV(mi);
+    memset(m, 0, sizeof(*m));
+    m->in = *in;
+    sc_move *pm = m_tail != m_head ? MV(m_tail - 1) : 0;
+    int junction = J_STOP;
+    double h = 0.0;
+    if (pm) {
+        int tc = pm->in.term_cond;
+        double ang = tangentAngle(&pm->in.geom, &m->in.geom);
+        int lines = pm->in.geom.type == SC_LINE && m->in.geom.type == SC_LINE;
+        int gated = pm->in.indexer_jnum != -1 || m->in.indexer_jnum != -1 || m->in.atspeed
+            || pm->in.sync != m->in.sync || pm->in.uu_per_rev != m->in.uu_per_rev;
+        if (!gated && lines && ang < 1e-9
+                && (tc == TC_TERM_COND_PARABOLIC || tc == TC_TERM_COND_TANGENT
+                    || tc == TC_TERM_COND_EXACT)) {
+            junction = J_STRAIGHT;
+        } else if (!gated && (tc == TC_TERM_COND_PARABOLIC || tc == TC_TERM_COND_TANGENT)) {
+            sc_piece const *op = PC(pm->own);
+            double hmax = mn(0.5 * pm->in.geom.L, 0.5 * m->in.geom.L);
+            hmax = mn(hmax, 0.999 * op->L);
+            if (ex.run != SC_NONE && op->run <= ex.run) {
+                /* leave the motion room to stop before the blend */
+                sc_run const *R = RN(ex.run);
+                double stop = scRamp(ex.v, ex.a, 0.0, R->A, R->J, 0);
+                hmax = mn(hmax, pieceEnd(op) - ex.s - stop - 1e-6);
+            }
+            h = blendLength(pm, m, hmax);
+            if (h > 1e-6) {
+                junction = J_BLEND;
+            }
+        }
+    }
+    /* try the layout asked for, then ones that change less of the queue */
+    if (layOut(mi, pm, junction, h, 1) != 0
+            && layOut(mi, pm, junction, h, 0) != 0) {
+        int k, ok = 0;
+        for (k = 0; k < 4 && junction == J_BLEND && !ok; k++) {
+            h *= 0.5;
+            ok = h > 1e-6 && layOut(mi, pm, J_BLEND, h, 0) == 0;
+        }
+        if (!ok && layOut(mi, pm, J_STOP, 0.0, 0) != 0) {
+            sc_print("scurve: could not queue move %d\n", in->id);
+            return -1;
+        }
+    }
+    m_tail++;
+    scPoseFromVec(&goal, &in->geom.p1);
+    return 0;
+}
+
+/* ------------------------------------------------------------ planning */
+
+static double softCap(sc_run const *R, sc_cycle_in const *in)
+{
+    if (in->pausing || in->aborting) {
+        return 0.0;
+    }
+    double f;
+    if (R->sync == TC_SYNC_VELOCITY) {
+        f = fabs(in->spindle_speed) * R->upr * in->feed_scale;
+    } else {
+        f = R->F * in->feed_scale;
+    }
+    if (R->vls > 0.0 && in->vlimit > 0.0) {
+        f = mn(f, in->vlimit * R->vls);
+    }
+    return mn(mx(f, 0.0), R->V);
+}
+
+/* the speed to aim for at the end of run r: the speed allowed there, and
+ * the requested feed of the runs ahead in the window */
+static double endTarget(unsigned r, sc_cycle_in const *in)
+{
+    unsigned last = r_tail - 1;
+    if (r == last) {
+        return 0.0;
+    }
+    unsigned w = r + SC_WINDOW < last ? r + SC_WINDOW : last;
+    double S = w == last ? 0.0 : RN(w + 1)->Hb;
+    unsigned j;
+    for (j = w; j > r; j--) {
+        sc_run const *R = RN(j);
+        double cap = R->stop_in ? 0.0 : mn(R->Hb, mn(softCap(R, in), softCap(RN(j - 1), in)));
+        S = mn(cap, scReachUp(S, R->D, R->A, R->J));
+    }
+    return mn(S, RN(r + 1)->Hb);
+}
+
+/* plan the rest of run r from (v, a) at s */
+static int planFrom(unsigned r, double s, double v, double a, sc_cycle_in const *in, sc_prof *p,
+        double *cap_out)
+{
+    sc_run const *R = RN(r);
+    double D = mx(0.0, runEnd(R) - s);
+    double cap = softCap(R, in);
+    double hbn = hbNext(r);
+    *cap_out = cap;
+    if (cap <= 0.0) {
+        double vlow = scReachDown(v, a, D, R->A, R->J);
+        if (vlow < 0.0) {
+            return -1;
+        }
+        if (vlow <= 0.0) {
+            scPlanHalt(v, a, R->A, R->J, p);
+            return 0;
+        }
+        return scPlanRun(v, a, vlow, D, vlow, R->A, R->J, p);
+    }
+    double vt = endTarget(r, in);
+    double vtop = mn(cap, R->V);
+    /* no higher than it can speed up to */
+    double vhigh = scReachHigh(v, a, D, R->A, R->J);
+    if (vhigh >= 0.0 && vt > vhigh) {
+        vt = vhigh * (1.0 - 1e-12);
+    }
+    if (scPlanRun(v, a, vt, D, vtop, R->A, R->J, p) == 0) {
+        return 0;
+    }
+    /* it cannot slow down to the feed asked for in time: as low as it can */
+    double vlow = scReachDown(v, a, D, R->A, R->J);
+    if (vlow < 0.0) {
+#ifdef SC_DEBUG
+        sc_print("planFrom fail0: v %.9f a %.9f D %.9f\n", v, a, D);
+#endif
+        return -1;
+    }
+    double v1 = mx(vt, vlow * (1.0 + 1e-9) + 1e-12);
+    if (v1 > hbn * (1.0 + 1e-9) + 1e-9) {
+#ifdef SC_DEBUG
+        sc_print("planFrom fail: r %u s %f v %.9f a %.6f D %.9f vt %.9f vlow %.9f hbn %.9f A %f J %f Hb_r %.9f last %d\n",
+                r, s, v, a, D, vt, vlow, hbn, R->A, R->J, R->Hb, r + 1 == r_tail);
+#endif
+        return -1;
+    }
+    int res = scPlanRun(v, a, v1, D, mx(vtop, v1), R->A, R->J, p);
+#ifdef SC_DEBUG
+    if (res) {
+        sc_print("planFrom fail2: r %u s %f v %.9f a %.6f D %.9f vt %.9f vlow %.9f v1 %.9f hbn %.9f A %f J %f Hb_r %.9f last %d ramp %.12f\n",
+                r, s, v, a, D, vt, vlow, v1, hbn, R->A, R->J, R->Hb, r + 1 == r_tail, scRamp(v, a, v1, R->A, R->J, 0));
+    }
+#endif
+    return res;
+}
+
+static int replan(sc_cycle_in const *in)
+{
+    sc_prof p;
+    double cap;
+    if (planFrom(ex.run, ex.s, ex.v, ex.a, in, &p, &cap) != 0) {
+        return -1;
+    }
+    ex.prof = p;
+    ex.prof_s0 = ex.s;
+    ex.prof_t = 0.0;
+    ex.cap_planned = cap;
+    ex.hb_planned = hbNext(ex.run);
+    ex.end_bound = ex.run + 1 == r_tail || p.v1 >= ex.hb_planned * (1.0 - 1e-6);
+    ex.force = 0;
+    return 0;
+}
+
+static int gatesOpen(unsigned r, sc_cycle_in const *in)
+{
+    sc_run const *R = RN(r);
+    sc_move const *m = MV(PC(R->p0)->move);
+    if (!R->stop_in && ex.v > 0.0) {
+        return 1;
+    }
+    if ((int)(R->p0 - p_head) > 0) {
+        /* a locking indexer locks again before anything else moves */
+        sc_move const *pm = MV(PC(R->p0 - 1)->move);
+        if (pm != m && pm->in.indexer_jnum != -1 && in->set_unlock) {
+            in->set_unlock(pm->in.indexer_jnum, 0);
+            if (in->is_unlocked && in->is_unlocked(pm->in.indexer_jnum)) {
+                return 0;
+            }
+        }
+    }
+    if (m->in.atspeed && !in->spindles_at_speed) {
+        return 0;
+    }
+    if (m->in.indexer_jnum != -1 && in->set_unlock) {
+        in->set_unlock(m->in.indexer_jnum, 1);
+        if (in->is_unlocked && !in->is_unlocked(m->in.indexer_jnum)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* start run r from the motion's state at its start */
+static int enterRun(unsigned r, sc_cycle_in const *in)
+{
+    sc_run *R = RN(r);
+    if (!gatesOpen(r, in)) {
+        ex.waiting = 1;
+        return -1;
+    }
+    ex.waiting = 0;
+    R->entered = 1;
+    ex.run = r;
+    ex.s = R->S0;
+    ex.a = 0.0;
+    if (replan(in) != 0) {
+        /* rounding: the end speed of the run before is a hair too high */
+        sc_print("scurve: no plan for run at %f, v %f\n", R->S0, ex.v);
+        scPlanHalt(ex.v, 0.0, R->A, R->J, &ex.prof);
+        ex.prof_s0 = ex.s;
+        ex.prof_t = 0.0;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------ cycle */
+
+static void dropDone(sc_cycle_in const *in)
+{
+    while (r_head != r_tail && r_head != ex.run && runEnd(RN(r_head)) <= ex.s + 1e-12
+            && (ex.run == SC_NONE || (int)(ex.run - r_head) > 0)) {
+        r_head++;
+    }
+    while (p_head != p_tail && p_head != ex.piece && (ex.piece == SC_NONE
+                || (int)(ex.piece - p_head) > 0)) {
+        p_head++;
+    }
+    while (m_head != m_tail && m_head != ex.cur_move && (ex.cur_move == SC_NONE
+                || (int)(ex.cur_move - m_head) > 0)) {
+        sc_move const *m = MV(m_head);
+        if (m->in.indexer_jnum != -1 && in->set_unlock && m_head + 1 == m_tail) {
+            /* the last move: nothing to wait at, lock now */
+            in->set_unlock(m->in.indexer_jnum, 0);
+        }
+        m_head++;
+    }
+}
+
+static void finishAll(sc_cycle_in const *in)
+{
+    /* at rest at the end of the queue: every move is done */
+    ex.run = SC_NONE;
+    ex.piece = SC_NONE;
+    ex.cur_move = SC_NONE;
+    dropDone(in);
+    r_head = r_tail;
+    p_head = p_tail;
+}
+
+static void locate(sc_cycle_in const *in)
+{
+    if (p_head == p_tail) {
+        return;
+    }
+    if (ex.piece == SC_NONE || (int)(ex.piece - p_head) < 0) {
+        ex.piece = p_head;
+    }
+    while (ex.piece + 1 != p_tail && ex.s >= pieceEnd(PC(ex.piece))
+            && PC(ex.piece + 1)->L >= 0.0 && ex.s >= PC(ex.piece + 1)->S0) {
+        if (ex.s == pieceEnd(PC(ex.piece)) && ex.v <= 0.0) {
+            break;
+        }
+        ex.piece++;
+    }
+    unsigned mi = PC(ex.piece)->move;
+    if (mi != ex.cur_move) {
+        sc_move *m = MV(mi);
+        ex.cur_move = mi;
+        if (!m->dio_done) {
+            m->dio_done = 1;
+            if (in->toggle_dio) {
+                in->toggle_dio(&m->in.syncdio);
+            }
+        }
+    }
+}
+
+static void clearAll(void)
+{
+    EmcPose here;
+    if (ex.piece != SC_NONE && p_head != p_tail) {
+        sc_piece const *p = PC(ex.piece);
+        sc_vec v;
+        scGeomEval(p->geom, p->u0 + (ex.s - p->S0), &v, 0, 0);
+        scPoseFromVec(&here, &v);
+    } else {
+        here = goal;
+    }
+    double s = ex.s;
+    scReset(&here);
+    ex.s = s;
+}
+
+void scCycle(sc_cycle_in const *in, sc_cycle_out *out)
+{
+    double t = in->dt;
+    int k;
+    memset(out, 0, sizeof(*out));
+
+    if (in->aborting && ex.v <= 0.0 && fabs(ex.a) <= 1e-9) {
+        clearAll();
+        out->abort_done = 1;
+    }
+    hbWork(SC_HB_BUDGET);
+
+    if (ex.run != SC_NONE) {
+        double cap = softCap(RN(ex.run), in);
+        int again = ex.force
+            || (ex.prof.halt && cap > 0.0)
+            || fabs(cap - ex.cap_planned) > 2e-3 * mx(cap, ex.cap_planned) + 1e-9
+            || (ex.end_bound && hbNext(ex.run) > ex.hb_planned * (1.0 + 1e-4) + 1e-9);
+        if (again && replan(in) != 0 && ex.force) {
+            sc_print("scurve: lost the plan at %f\n", ex.s);
+            ex.force = 0;
+        }
+    }
+
+    for (k = 0; k < 10000 && t > 0.0; k++) {
+        if (ex.run == SC_NONE) {
+            /* at rest: start the next run that begins here */
+            unsigned r;
+            for (r = r_head; r != r_tail && runEnd(RN(r)) <= ex.s + 1e-12; r++) {
+            }
+            if (r == r_tail || in->pausing || in->aborting) {
+                break;
+            }
+            ex.v = 0.0;
+            if (enterRun(r, in) != 0) {
+                break;
+            }
+            continue;
+        }
+        double nt = ex.prof_t + t;
+        if (ex.prof.halt || nt <= ex.prof.T) {
+            double ds;
+            ex.prof_t = mn(nt, ex.prof.T);
+            scProfEval(&ex.prof, ex.prof_t, &ds, &ex.v, &ex.a, &ex.j);
+            ex.s = ex.prof_s0 + ds;
+            if (ex.prof.halt && ex.prof_t >= ex.prof.T) {
+                ex.v = ex.a = ex.j = 0.0;
+            }
+            break;
+        }
+        /* the profile ends within this cycle, at the end of the run */
+        t = nt - ex.prof.T;
+        sc_run const *R = RN(ex.run);
+        ex.s = runEnd(R);
+        ex.v = ex.prof.v1;
+        ex.a = 0.0;
+        if (ex.run + 1 == r_tail) {
+            ex.v = 0.0;
+            ex.j = 0.0;
+            ex.run = SC_NONE;
+            break;
+        }
+        if (enterRun(ex.run + 1, in) != 0) {
+            /* held at a gate, which only a stop leads to */
+            ex.run = SC_NONE;
+            ex.v = 0.0;
+            break;
+        }
+    }
+
+    locate(in);
+    if (ex.run == SC_NONE && ex.v <= 0.0 && !ex.waiting) {
+        unsigned r;
+        for (r = r_head; r != r_tail && runEnd(RN(r)) <= ex.s + 1e-12; r++) {
+        }
+        if (r == r_tail) {
+            finishAll(in);
+        }
+    }
+    dropDone(in);
+
+    /* status */
+    out->v = ex.v;
+    out->a = ex.a;
+    out->j = ex.j;
+    out->depth = scDepth();
+    out->done = out->depth == 0 && ex.v <= 0.0;
+    if (ex.piece != SC_NONE && p_head != p_tail) {
+        sc_piece const *p = PC(ex.piece);
+        sc_move const *m = MV(p->move);
+        sc_vec pos, d1;
+        scGeomEval(p->geom, p->u0 + (ex.s - p->S0), &pos, &d1, 0);
+        scPoseFromVec(&out->pos, &pos);
+        double n = sqrt(d1.v[0] * d1.v[0] + d1.v[1] * d1.v[1] + d1.v[2] * d1.v[2]);
+        if (n > 1e-12) {
+            out->dir.x = d1.v[0] / n;
+            out->dir.y = d1.v[1] / n;
+            out->dir.z = d1.v[2] / n;
+        }
+        out->active = 1;
+        out->id = m->in.id;
+        out->tag = m->in.tag;
+        out->canon_type = m->in.canon_type;
+        out->enables = m->in.enables;
+        out->reqvel = m->in.vel;
+        out->dist_to_go = mx(0.0, pieceEnd(PC(m->own)) - ex.s);
+        scPoseFromVec(&out->move_end, &m->in.geom.p1);
+        out->active_depth = p->geom == &m->blend ? 2 : 1;
+    } else {
+        out->pos = goal;
+        out->move_end = goal;
+    }
+}

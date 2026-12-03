@@ -1,0 +1,433 @@
+/********************************************************************
+* Description: sc_geom.c
+*   Geometry and limit projection for the scurve planner.
+*
+*   The arc evaluation and the derivative bounds follow the tpnext
+*   planner by Luca Toniolo.
+*
+* License: GPL Version 2
+* System: Linux
+********************************************************************/
+#ifdef RTAPI
+#include <rtapi_math.h>
+#else
+#include <math.h>
+#endif
+#include "sc_geom.h"
+
+#define SC_TINY 1e-12
+#define SC_BIG 1e30
+
+/* share of the axis acceleration and jerk the curvature of a piece may
+ * take at its speed cap: the rest is left for changing speed along it */
+#define SC_CURVE_ACC 0.7
+#define SC_CURVE_JERK 0.5
+
+static double mn(double a, double b)
+{
+    return b < a ? b : a;
+}
+
+static double mx(double a, double b)
+{
+    return b > a ? b : a;
+}
+
+void scVecFromPose(sc_vec *v, EmcPose const *p)
+{
+    v->v[0] = p->tran.x;
+    v->v[1] = p->tran.y;
+    v->v[2] = p->tran.z;
+    v->v[3] = p->a;
+    v->v[4] = p->b;
+    v->v[5] = p->c;
+    v->v[6] = p->u;
+    v->v[7] = p->v;
+    v->v[8] = p->w;
+}
+
+void scPoseFromVec(EmcPose *p, sc_vec const *v)
+{
+    p->tran.x = v->v[0];
+    p->tran.y = v->v[1];
+    p->tran.z = v->v[2];
+    p->a = v->v[3];
+    p->b = v->v[4];
+    p->c = v->v[5];
+    p->u = v->v[6];
+    p->v = v->v[7];
+    p->w = v->v[8];
+}
+
+static double norm3(double const *x)
+{
+    return sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+}
+
+/* feed length as RS274NGC measures it: XYZ if XYZ moves, else UVW,
+ * else ABC */
+static double feedLength(sc_vec const *d)
+{
+    double l = norm3(&d->v[0]);
+    if (l > 1e-9) {
+        return l;
+    }
+    l = norm3(&d->v[6]);
+    if (l > 1e-9) {
+        return l;
+    }
+    return norm3(&d->v[3]);
+}
+
+int scGeomLine(sc_geom *g, EmcPose const *start, EmcPose const *end)
+{
+    sc_vec d;
+    int i;
+    g->type = SC_LINE;
+    scVecFromPose(&g->p0, start);
+    scVecFromPose(&g->p1, end);
+    for (i = 0; i < SC_NAX; i++) {
+        d.v[i] = g->p1.v[i] - g->p0.v[i];
+    }
+    g->L = feedLength(&d);
+    if (g->L <= 1e-9) {
+        return -1;
+    }
+    for (i = 0; i < SC_NAX; i++) {
+        g->g.v[i] = d.v[i] / g->L;
+    }
+    return 0;
+}
+
+int scGeomArc(sc_geom *g, EmcPose const *start, EmcPose const *end,
+        PmCartesian const *center, PmCartesian const *normal, int turn)
+{
+    PmCircle c;
+    double helix;
+    int i;
+    g->type = SC_ARC;
+    scVecFromPose(&g->p0, start);
+    scVecFromPose(&g->p1, end);
+    if (pmCircleInit(&c, &start->tran, &end->tran, center, normal, turn)) {
+        return -1;
+    }
+    if (c.radius <= 1e-9 || c.angle <= 1e-9) {
+        return -1;
+    }
+    g->center = c.center;
+    g->rTan = c.rTan;
+    g->rPerp = c.rPerp;
+    g->rHelix = c.rHelix;
+    g->radius = c.radius;
+    g->spiral = c.spiral;
+    g->angle = c.angle;
+    pmCartMag(&c.rHelix, &helix);
+    double arc = c.angle * (c.radius + 0.5 * c.spiral);
+    g->L = sqrt(arc * arc + helix * helix);
+    if (g->L <= 1e-9) {
+        return -1;
+    }
+    for (i = 0; i < 3; i++) {
+        g->g.v[i] = 0.0;
+    }
+    for (i = 3; i < SC_NAX; i++) {
+        g->g.v[i] = (g->p1.v[i] - g->p0.v[i]) / g->L;
+    }
+    return 0;
+}
+
+void scGeomQuintic(sc_geom *g, double L, sc_vec const *p0, sc_vec const *d0,
+        sc_vec const *dd0, sc_vec const *p1, sc_vec const *d1, sc_vec const *dd1)
+{
+    int i;
+    g->type = SC_QUINTIC;
+    g->L = L;
+    g->p0 = *p0;
+    g->p1 = *p1;
+    for (i = 0; i < SC_NAX; i++) {
+        double D = p1->v[i] - p0->v[i];
+        double v0 = L * d0->v[i], v1 = L * d1->v[i];
+        double a0 = L * L * dd0->v[i], a1 = L * L * dd1->v[i];
+        g->c[0][i] = p0->v[i];
+        g->c[1][i] = v0;
+        g->c[2][i] = 0.5 * a0;
+        g->c[3][i] = 10.0 * D - 6.0 * v0 - 4.0 * v1 - 1.5 * a0 + 0.5 * a1;
+        g->c[4][i] = -15.0 * D + 8.0 * v0 + 7.0 * v1 + 1.5 * a0 - a1;
+        g->c[5][i] = 6.0 * D - 3.0 * v0 - 3.0 * v1 - 0.5 * a0 + 0.5 * a1;
+        g->g.v[i] = 0.0;
+    }
+}
+
+void scGeomEval(sc_geom const *g, double u, sc_vec *p, sc_vec *d1, sc_vec *d2)
+{
+    int i;
+    if (u < 0.0) {
+        u = 0.0;
+    } else if (u > g->L) {
+        u = g->L;
+    }
+    if (g->type == SC_LINE) {
+        for (i = 0; i < SC_NAX; i++) {
+            if (p) {
+                p->v[i] = u >= g->L ? g->p1.v[i] : g->p0.v[i] + g->g.v[i] * u;
+            }
+            if (d1) {
+                d1->v[i] = g->g.v[i];
+            }
+            if (d2) {
+                d2->v[i] = 0.0;
+            }
+        }
+        return;
+    }
+    if (g->type == SC_QUINTIC) {
+        double t = u / g->L, iL = 1.0 / g->L;
+        for (i = 0; i < SC_NAX; i++) {
+            double c0 = g->c[0][i], c1 = g->c[1][i], c2 = g->c[2][i];
+            double c3 = g->c[3][i], c4 = g->c[4][i], c5 = g->c[5][i];
+            if (p) {
+                p->v[i] = c0 + t * (c1 + t * (c2 + t * (c3 + t * (c4 + t * c5))));
+            }
+            if (d1) {
+                d1->v[i] = (c1 + t * (2.0 * c2 + t * (3.0 * c3 + t * (4.0 * c4 + t * 5.0 * c5)))) * iL;
+            }
+            if (d2) {
+                d2->v[i] = (2.0 * c2 + t * (6.0 * c3 + t * (12.0 * c4 + t * 20.0 * c5))) * iL * iL;
+            }
+        }
+        return;
+    }
+    double k = g->angle / g->L;
+    double phi = k * u;
+    double cs = cos(phi), sn = sin(phi);
+    double R = g->radius;
+    double r = R + g->spiral * phi / g->angle;
+    double rp = g->spiral / g->angle;
+    double const *rt = &g->rTan.x;
+    double const *rq = &g->rPerp.x;
+    double const *rh = &g->rHelix.x;
+    double const *ce = &g->center.x;
+    for (i = 0; i < 3; i++) {
+        double dir = (rt[i] * cs + rq[i] * sn) / R;
+        double dirp = (-rt[i] * sn + rq[i] * cs) / R;
+        if (p) {
+            p->v[i] = ce[i] + r * dir + rh[i] * phi / g->angle;
+        }
+        if (d1) {
+            d1->v[i] = k * (rp * dir + r * dirp + rh[i] / g->angle);
+        }
+        if (d2) {
+            d2->v[i] = k * k * (2.0 * rp * dirp - r * dir);
+        }
+    }
+    for (i = 3; i < SC_NAX; i++) {
+        if (p) {
+            p->v[i] = u >= g->L ? g->p1.v[i] : g->p0.v[i] + g->g.v[i] * u;
+        }
+        if (d1) {
+            d1->v[i] = g->g.v[i];
+        }
+        if (d2) {
+            d2->v[i] = 0.0;
+        }
+    }
+}
+
+/* the quintic of one axis over t in [t0, t1], as a quintic in [0, 1]:
+ * the bounds of its first three derivatives by t from the hull of the
+ * Bernstein coefficients of each */
+static void quinticBounds(double const c[6], double t0, double t1,
+        double *m1, double *m2, double *m3)
+{
+    static const double binom[6][6] = {
+        {1, 0, 0, 0, 0, 0}, {1, 1, 0, 0, 0, 0}, {1, 2, 1, 0, 0, 0},
+        {1, 3, 3, 1, 0, 0}, {1, 4, 6, 4, 1, 0}, {1, 5, 10, 10, 5, 1}};
+    double d = t1 - t0, cp[6], bz[6], dk = 1.0;
+    int k, m;
+    for (k = 0; k < 6; k++) {
+        double s = 0.0, tp = 1.0;
+        for (m = k; m < 6; m++) {
+            s += binom[m][k] * c[m] * tp;
+            tp *= t0;
+        }
+        cp[k] = s * dk;
+        dk *= d;
+    }
+    for (k = 0; k < 6; k++) {
+        double s = 0.0;
+        for (m = 0; m <= k; m++) {
+            s += binom[k][m] / binom[5][m] * cp[m];
+        }
+        bz[k] = s;
+    }
+    *m1 = *m2 = *m3 = 0.0;
+    for (k = 0; k < 5; k++) {
+        *m1 = mx(*m1, fabs(5.0 * (bz[k + 1] - bz[k])));
+    }
+    for (k = 0; k < 4; k++) {
+        *m2 = mx(*m2, fabs(20.0 * (bz[k + 2] - 2.0 * bz[k + 1] + bz[k])));
+    }
+    for (k = 0; k < 3; k++) {
+        *m3 = mx(*m3, fabs(60.0 * (bz[k + 3] - 3.0 * bz[k + 2] + 3.0 * bz[k + 1] - bz[k])));
+    }
+}
+
+void scGeomBounds(sc_geom const *g, double u0, double u1, sc_bounds *b)
+{
+    int i;
+    b->curved = 0;
+    for (i = 0; i < SC_NAX; i++) {
+        b->G.v[i] = fabs(g->g.v[i]);
+        b->G1.v[i] = 0.0;
+        b->G2.v[i] = 0.0;
+    }
+    if (g->type == SC_LINE) {
+        return;
+    }
+    if (g->type == SC_QUINTIC) {
+        double t0 = mx(0.0, u0 / g->L), t1 = mn(1.0, u1 / g->L);
+        double h = (t1 - t0) * g->L;
+        if (h <= 0.0) {
+            return;
+        }
+        for (i = 0; i < SC_NAX; i++) {
+            double c[6], m1, m2, m3;
+            int k;
+            for (k = 0; k < 6; k++) {
+                c[k] = g->c[k][i];
+            }
+            quinticBounds(c, t0, t1, &m1, &m2, &m3);
+            b->G.v[i] = m1 / h;
+            b->G1.v[i] = m2 / (h * h);
+            b->G2.v[i] = m3 / (h * h * h);
+            if (b->G1.v[i] > SC_TINY || b->G2.v[i] > SC_TINY) {
+                b->curved = 1;
+            }
+        }
+        return;
+    }
+    double k = g->angle / g->L;
+    double R = g->radius;
+    double rmax = R + mx(0.0, g->spiral);
+    double rp = fabs(g->spiral / g->angle);
+    double const *rt = &g->rTan.x;
+    double const *rq = &g->rPerp.x;
+    double const *rh = &g->rHelix.x;
+    b->curved = 1;
+    for (i = 0; i < 3; i++) {
+        double m = sqrt(rt[i] * rt[i] + rq[i] * rq[i]) / R;
+        b->G.v[i] = k * (rp * m + rmax * m + fabs(rh[i]) / g->angle);
+        b->G1.v[i] = k * k * (2.0 * rp * m + rmax * m);
+        b->G2.v[i] = k * k * k * (3.0 * rp * m + rmax * m);
+    }
+}
+
+/* the axes the blend tolerance is measured in */
+static int toleranceAxes(sc_geom const *a, sc_geom const *b)
+{
+    int base, i;
+    for (base = 0; base < SC_NAX; base += 3) {
+        for (i = base; i < base + 3; i++) {
+            if (fabs(a->p1.v[i] - a->p0.v[i]) > 1e-9 || fabs(b->p1.v[i] - b->p0.v[i]) > 1e-9
+                    || (a->type == SC_ARC && i < 3) || (b->type == SC_ARC && i < 3)) {
+                return base;
+            }
+        }
+    }
+    return 0;
+}
+
+static double segDist2(double const *p, double const *a, double const *b, int base)
+{
+    double ab[3], ap[3], ab2 = 0.0, t = 0.0, d2 = 0.0;
+    int i;
+    for (i = 0; i < 3; i++) {
+        ab[i] = b[base + i] - a[base + i];
+        ap[i] = p[base + i] - a[base + i];
+        ab2 += ab[i] * ab[i];
+        t += ap[i] * ab[i];
+    }
+    t = ab2 > SC_TINY ? mn(1.0, mx(0.0, t / ab2)) : 0.0;
+    for (i = 0; i < 3; i++) {
+        double e = ap[i] - t * ab[i];
+        d2 += e * e;
+    }
+    return d2;
+}
+
+#define SC_DEV_SAMPLES 16
+#define SC_DEV_PATH 24
+
+double scBlendDeviation(sc_geom const *q, sc_geom const *a, double ua,
+        sc_geom const *b, double ub)
+{
+    sc_vec path[2 * SC_DEV_PATH + 1];
+    int base = toleranceAxes(a, b);
+    int k, m, n = 0;
+    double worst = 0.0;
+    /* the replaced corner as a polyline: arcs are sampled finely enough
+     * that their chords stay well inside any tolerance a blend uses */
+    for (k = 0; k <= SC_DEV_PATH; k++) {
+        scGeomEval(a, ua + (a->L - ua) * k / SC_DEV_PATH, &path[n++], 0, 0);
+    }
+    for (k = 1; k <= SC_DEV_PATH; k++) {
+        scGeomEval(b, ub * k / SC_DEV_PATH, &path[n++], 0, 0);
+    }
+    for (k = 1; k < SC_DEV_SAMPLES; k++) {
+        sc_vec p;
+        double best = SC_BIG;
+        scGeomEval(q, q->L * k / SC_DEV_SAMPLES, &p, 0, 0);
+        for (m = 0; m + 1 < n; m++) {
+            best = mn(best, segDist2(p.v, path[m].v, path[m + 1].v, base));
+        }
+        worst = mx(worst, best);
+    }
+    return sqrt(worst);
+}
+
+double scSpeedCap(sc_axlim const *ax, sc_bounds const *b)
+{
+    double V = SC_BIG;
+    int i;
+    for (i = 0; i < SC_NAX; i++) {
+        if (ax->vel[i] > 0.0 && b->G.v[i] > SC_TINY) {
+            V = mn(V, ax->vel[i] / b->G.v[i]);
+        }
+        if (ax->acc[i] > 0.0 && b->G1.v[i] > SC_TINY) {
+            V = mn(V, sqrt(SC_CURVE_ACC * ax->acc[i] / b->G1.v[i]));
+        }
+        if (ax->jerk[i] > 0.0 && b->G2.v[i] > SC_TINY) {
+            V = mn(V, cbrt(SC_CURVE_JERK * ax->jerk[i] / b->G2.v[i]));
+        }
+    }
+    return V;
+}
+
+void scTangentLimits(sc_axlim const *ax, sc_bounds const *b, double V, double *A, double *J)
+{
+    double a = SC_BIG, j = SC_BIG;
+    int i;
+    /* of the jerk the curvature leaves, two thirds for s''' P' and one
+     * third for the cross term 3 s' s'' P'' */
+    double fj = b->curved ? 2.0 / 3.0 : 1.0;
+    for (i = 0; i < SC_NAX; i++) {
+        double G = b->G.v[i], G1 = b->G1.v[i], G2 = b->G2.v[i];
+        if (ax->acc[i] > 0.0) {
+            double ra = ax->acc[i] - V * V * G1;
+            if (G > SC_TINY) {
+                a = mn(a, ra / G);
+            }
+        }
+        if (ax->jerk[i] > 0.0) {
+            double rj = ax->jerk[i] - V * V * V * G2;
+            if (G > SC_TINY) {
+                j = mn(j, fj * rj / G);
+            }
+            if (G1 > SC_TINY && V > SC_TINY) {
+                a = mn(a, (1.0 - fj) * rj / (3.0 * V * G1));
+            }
+        }
+    }
+    *A = a;
+    *J = j;
+}
