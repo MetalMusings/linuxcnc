@@ -378,59 +378,62 @@ static double segDist2(double const *p, double const *a, double const *b, int ba
 #define SC_DEV_PATH 24
 
 /* a leg of the corner a blend replaces, for distances to it: a segment,
- * a planar arc measured exactly, or else (helices, spirals) a polyline
- * fine enough that its chords stay well inside any tolerance */
+ * an arc or helix measured exactly, or (arcs whose radius changes much
+ * along the leg) a polyline fine enough that its chords stay well inside
+ * any tolerance */
 typedef struct {
-    int kind;               /* 0 polyline, 1 planar arc */
+    int kind;               /* 0 polyline, 1 helix */
     int n;
-    double sag;             /* how far the curve can be from its chords */
+    double sag;             /* how far the leg can be from what is measured */
     sc_vec pts[SC_DEV_PATH + 1];
-    /* planar arc */
-    double c[3], ex[3], ey[3], ez[3], r, phi0, span;
+    /* helix: c + r (ex cos phi + ey sin phi) + ez kz phi, phi in
+     * [phi0, phi0 + span] */
+    double c[3], ex[3], ey[3], ez[3], r, kz, phi0, span;
 } sc_leg;
-
-static int planarArc(sc_geom const *g)
-{
-    double h = sqrt(g->rHelix.x * g->rHelix.x + g->rHelix.y * g->rHelix.y
-            + g->rHelix.z * g->rHelix.z);
-    return g->type == SC_ARC && fabs(g->spiral) <= 1e-9 * (1.0 + g->radius) && h <= 1e-9;
-}
 
 static void legInit(sc_leg *l, sc_geom const *g, double u0, double u1, int base)
 {
     int k;
-    if (planarArc(g) && base == 0) {
-        double const *rt = &g->rTan.x, *rp = &g->rPerp.x;
-        double r = g->radius;
-        l->kind = 1;
-        l->r = r;
-        l->c[0] = g->center.x;
-        l->c[1] = g->center.y;
-        l->c[2] = g->center.z;
-        for (k = 0; k < 3; k++) {
-            l->ex[k] = rt[k] / r;
-            l->ey[k] = rp[k] / r;
+    l->sag = 0.0;
+    if (g->type == SC_ARC) {
+        /* a chord of length c of a curve of curvature at most 1 / rmin
+         * stays within c^2 / (8 rmin) of it; a helix curves less than its
+         * circle */
+        double rmin = g->radius + mn(0.0, g->spiral);
+        double c = (u1 - u0) / SC_DEV_PATH;
+        double sag = rmin > SC_TINY ? c * c / (8.0 * rmin) : c;
+        /* a spiral, as a helix of its mean radius on the leg, is at most
+         * the change of radius over half the leg off */
+        double phi0 = g->angle * u0 / g->L, span = g->angle * (u1 - u0) / g->L;
+        double dr = 0.5 * fabs(g->spiral) * span / g->angle;
+        if (base == 0 && dr <= sag) {
+            double const *rt = &g->rTan.x, *rp = &g->rPerp.x, *rh = &g->rHelix.x;
+            double R = g->radius;
+            l->kind = 1;
+            l->sag = dr;
+            l->r = R + g->spiral * (phi0 + 0.5 * span) / g->angle;
+            l->c[0] = g->center.x;
+            l->c[1] = g->center.y;
+            l->c[2] = g->center.z;
+            for (k = 0; k < 3; k++) {
+                l->ex[k] = rt[k] / R;
+                l->ey[k] = rp[k] / R;
+            }
+            l->ez[0] = l->ex[1] * l->ey[2] - l->ex[2] * l->ey[1];
+            l->ez[1] = l->ex[2] * l->ey[0] - l->ex[0] * l->ey[2];
+            l->ez[2] = l->ex[0] * l->ey[1] - l->ex[1] * l->ey[0];
+            l->kz = (rh[0] * l->ez[0] + rh[1] * l->ez[1] + rh[2] * l->ez[2]) / g->angle;
+            l->phi0 = phi0;
+            l->span = span;
+            l->n = 1;
+            scGeomEval(g, u0, &l->pts[0], 0, 0);
+            scGeomEval(g, u1, &l->pts[1], 0, 0);
+            return;
         }
-        l->ez[0] = l->ex[1] * l->ey[2] - l->ex[2] * l->ey[1];
-        l->ez[1] = l->ex[2] * l->ey[0] - l->ex[0] * l->ey[2];
-        l->ez[2] = l->ex[0] * l->ey[1] - l->ex[1] * l->ey[0];
-        l->phi0 = g->angle * u0 / g->L;
-        l->span = g->angle * (u1 - u0) / g->L;
-        l->n = 1;
-        scGeomEval(g, u0, &l->pts[0], 0, 0);
-        scGeomEval(g, u1, &l->pts[1], 0, 0);
-        return;
+        l->sag = sag;
     }
     l->kind = 0;
     l->n = g->type == SC_LINE ? 1 : SC_DEV_PATH;
-    l->sag = 0.0;
-    if (g->type == SC_ARC) {
-        /* a chord of length c of a curve of curvature at most k stays
-         * within k c^2 / 8 of it; a helix curves less than its circle */
-        double rmin = g->radius + mn(0.0, g->spiral);
-        double c = (u1 - u0) / l->n;
-        l->sag = rmin > SC_TINY ? c * c / (8.0 * rmin) : c;
-    }
     for (k = 0; k <= l->n; k++) {
         scGeomEval(g, u0 + (u1 - u0) * k / l->n, &l->pts[k], 0, 0);
     }
@@ -447,6 +450,87 @@ static double ptDist2(double const *p, double const *a, int base)
     return d2;
 }
 
+/* squared distance from the point at (rho, alpha, z) in the helix frame
+ * to the helix at phi, without the cancellation of the cosine form */
+static double helixF(sc_leg const *l, double rho, double alpha, double z, double phi)
+{
+    double s = sin(0.5 * (phi - alpha)), e = rho - l->r, w = z - l->kz * phi;
+    return e * e + 4.0 * l->r * rho * s * s + w * w;
+}
+
+/*
+ * The distance to a helix. With the point at (rho, alpha, z) in its frame,
+ * f(phi) = (rho - r)^2 + 4 r rho sin^2((phi - alpha) / 2) + (z - kz phi)^2
+ * and f'(phi) / 2 = r rho sin(phi - alpha) + kz (kz phi - z), which rises
+ * where r rho cos(phi - alpha) + kz^2 > 0: within thc of alpha + 2 pi m,
+ * thc = acos(-kz^2 / (r rho)). So each turn has at most one minimum, the
+ * root of f' there, and the others are at the ends of the leg.
+ */
+static double helixDist2(sc_leg const *l, double const *p, double rho, double alpha, double z)
+{
+    double a = l->phi0, b = l->phi0 + l->span;
+    double best = mn(ptDist2(p, l->pts[0].v, 0), ptDist2(p, l->pts[1].v, 0));
+    double rr = l->r * rho, k2 = l->kz * l->kz;
+    int m, mlo, mhi;
+    if (rr <= SC_TINY) {
+        /* on the axis: only the height counts */
+        if (fabs(l->kz) > SC_TINY) {
+            double phi = mn(b, mx(a, z / l->kz));
+            best = mn(best, helixF(l, rho, alpha, z, phi));
+        }
+        return best;
+    }
+    double thc = rr > k2 ? acos(-k2 / rr) : M_PI;
+    mlo = (int)ceil((a - alpha - thc) / (2.0 * M_PI));
+    mhi = (int)floor((b - alpha + thc) / (2.0 * M_PI));
+    for (m = mlo; m <= mhi; m++) {
+        double pm = alpha + 2.0 * M_PI * m;
+        double lo = mx(a, pm - thc), hi = mn(b, pm + thc), phi;
+        int it;
+        if (lo >= hi) {
+            continue;
+        }
+        double glo = rr * sin(lo - alpha) + l->kz * (l->kz * lo - z);
+        double ghi = rr * sin(hi - alpha) + l->kz * (l->kz * hi - z);
+        if (glo >= 0.0) {
+            phi = lo;
+        } else if (ghi <= 0.0) {
+            phi = hi;
+        } else {
+            /* Newton kept inside the bracket, which halves when it would
+             * leave it, from the root of f' with sin linearized; the
+             * distance is stationary at the minimum, so phi need not be
+             * found to the last digit: once a step is below 1e-5 the one
+             * taken leaves an error of order 1e-10, and a point of the
+             * helix is never nearer than its nearest point anyway */
+            phi = pm + l->kz * (z - l->kz * pm) / (rr + k2);
+            if (!(phi > lo && phi < hi)) {
+                phi = 0.5 * (lo + hi);
+            }
+            for (it = 0; it < 60; it++) {
+                double g = rr * sin(phi - alpha) + l->kz * (l->kz * phi - z);
+                if (g > 0.0) {
+                    hi = phi;
+                } else {
+                    lo = phi;
+                }
+                double dg = rr * cos(phi - alpha) + k2;
+                double nx = dg > 0.0 ? phi - g / dg : 0.5 * (lo + hi);
+                if (!(nx > lo && nx < hi)) {
+                    nx = 0.5 * (lo + hi);
+                }
+                if (fabs(nx - phi) <= 1e-5) {
+                    phi = nx;
+                    break;
+                }
+                phi = nx;
+            }
+        }
+        best = mn(best, helixF(l, rho, alpha, z, phi));
+    }
+    return best;
+}
+
 static double legDist2(sc_leg const *l, double const *p, int base)
 {
     double best = SC_BIG;
@@ -459,17 +543,24 @@ static double legDist2(sc_leg const *l, double const *p, int base)
             y += q[m] * l->ey[m];
             z += q[m] * l->ez[m];
         }
-        double d = atan2(y, x) - l->phi0;
-        d -= 2.0 * M_PI * floor(d / (2.0 * M_PI));
-        if (l->span >= 2.0 * M_PI || d <= l->span) {
-            /* the nearest point of the circle is on the leg */
-            double e = sqrt(x * x + y * y) - l->r;
-            return e * e + z * z;
+        double rho = sqrt(x * x + y * y), alpha = atan2(y, x);
+        if (fabs(l->kz) <= 1e-12) {
+            /* planar: the nearest point of the circle, if on the leg */
+            double d = alpha - l->phi0;
+            d -= 2.0 * M_PI * floor(d / (2.0 * M_PI));
+            if (l->span >= 2.0 * M_PI || d <= l->span) {
+                double e = rho - l->r;
+                best = e * e + z * z;
+            } else {
+                best = mn(ptDist2(p, l->pts[0].v, 0), ptDist2(p, l->pts[1].v, 0));
+            }
+        } else {
+            best = helixDist2(l, p, rho, alpha, z);
         }
-        return mn(ptDist2(p, l->pts[0].v, 0), ptDist2(p, l->pts[1].v, 0));
-    }
-    for (m = 0; m < l->n; m++) {
-        best = mn(best, segDist2(p, l->pts[m].v, l->pts[m + 1].v, base));
+    } else {
+        for (m = 0; m < l->n; m++) {
+            best = mn(best, segDist2(p, l->pts[m].v, l->pts[m + 1].v, base));
+        }
     }
     if (l->sag > 0.0) {
         /* never less than the true distance */

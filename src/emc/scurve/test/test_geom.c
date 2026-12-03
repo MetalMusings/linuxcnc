@@ -1,6 +1,6 @@
 /* Tests of the blend deviation: the deviation of random corner blends
- * between lines, planar arcs and helices in any orientation against a
- * brute force distance to densely sampled legs. */
+ * between lines, planar arcs, helices and spirals in any orientation
+ * against a brute force distance to densely sampled legs. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -64,11 +64,21 @@ static int randomMove(sc_geom *g, EmcPose const *start, EmcPose *end, int kind)
     e.x = c.x + r * (cos(th) * u.x + sin(th) * w.x);
     e.y = c.y + r * (cos(th) * u.y + sin(th) * w.y);
     e.z = c.z + r * (cos(th) * u.z + sin(th) * w.z);
-    if (kind == 2) {
+    if (kind == 2 || kind == 4) {
         double hz = urand(-5, 5);
         e.x += hz * n.x;
         e.y += hz * n.y;
         e.z += hz * n.z;
+    }
+    if (kind >= 3) {
+        /* a spiral: the end off the circle, a little (rounded G-code) or
+         * a lot */
+        double f = rand() % 2 ? urand(-1e-5, 1e-5) : urand(-0.2, 0.2);
+        double ex = e.x - c.x, ey = e.y - c.y, ez = e.z - c.z;
+        double dn2 = ex * n.x + ey * n.y + ez * n.z;
+        e.x += f * (ex - dn2 * n.x);
+        e.y += f * (ey - dn2 * n.y);
+        e.z += f * (ez - dn2 * n.z);
     }
     end->tran = e;
     return scGeomArc(g, start, end, &c, &n, rand() % 4 == 0 ? 1 : 0);
@@ -76,16 +86,7 @@ static int randomMove(sc_geom *g, EmcPose const *start, EmcPose *end, int kind)
 
 #define DENSE 4000
 
-static int helical(sc_geom const *g)
-{
-    return g->type == SC_ARC && (fabs(g->spiral) > 1e-9 || g->rHelix.x * g->rHelix.x
-            + g->rHelix.y * g->rHelix.y + g->rHelix.z * g->rHelix.z > 1e-18);
-}
-
-static double rmin(sc_geom const *g)
-{
-    return g->type == SC_ARC ? g->radius + fmin(0.0, g->spiral) : 1e30;
-}
+#define DENSE 4000
 
 static double brute(sc_geom const *q, sc_geom const *a, double ua, sc_geom const *b, double ub)
 {
@@ -116,6 +117,22 @@ static double brute(sc_geom const *q, sc_geom const *a, double ua, sc_geom const
     return sqrt(worst);
 }
 
+/* how much the deviation may be over the truth: a spiral leg is
+ * measured as the helix of its mean radius plus the change of radius over
+ * half the leg, or as chords plus their sagitta when that is less */
+static double overOf(sc_geom const *g, double h)
+{
+    if (g->type != SC_ARC || fabs(g->spiral) <= 0.0) {
+        return 0.0;
+    }
+    double dr = 0.5 * fabs(g->spiral) * h / g->L;
+    double c = h / 24, rmin = g->radius + fmin(0.0, g->spiral);
+    double sag = c * c / (8.0 * rmin);
+    return 2.0 * fmin(dr, sag);
+}
+
+static int kinds[2][5];
+
 int main(void)
 {
     int t, tested = 0;
@@ -123,8 +140,9 @@ int main(void)
     for (t = 0; t < 3000; t++) {
         EmcPose s, m, e;
         sc_geom a, b, q;
+        int ka, kb;
         memset(&s, 0, sizeof(s));
-        if (randomMove(&a, &s, &m, rand() % 3) || randomMove(&b, &m, &e, rand() % 3)) {
+        if (randomMove(&a, &s, &m, ka = rand() % 5) || randomMove(&b, &m, &e, kb = rand() % 5)) {
             continue;
         }
         double h = urand(0.01, 0.5) * fmin(a.L, b.L);
@@ -140,10 +158,7 @@ int main(void)
          * chords are up to a sagitta from the curve, and that much is
          * added to stay above it */
         double slack = 1e-6 + 1e-4 * bf;
-        double over = 0.0;
-        if (helical(&a) || helical(&b)) {
-            over = 2.0 * (h / 24) * (h / 24) / (8.0 * fmin(rmin(&a), rmin(&b)));
-        }
+        double over = fmax(overOf(&a, h), overOf(&b, h));
         if (dv < bf - slack || dv > bf + over + slack) {
             fails++;
             if (fails < 20) {
@@ -152,7 +167,12 @@ int main(void)
             }
         }
         tested++;
+        kinds[0][ka]++;
+        kinds[1][kb]++;
     }
-    printf("%s: %d failures of %d\n", fails ? "FAIL" : "ok", fails, tested);
+    printf("%s: %d failures of %d (lines %d, arcs %d, helices %d, spirals %d, helical spirals %d)\n",
+            fails ? "FAIL" : "ok", fails, tested, kinds[0][0] + kinds[1][0],
+            kinds[0][1] + kinds[1][1], kinds[0][2] + kinds[1][2], kinds[0][3] + kinds[1][3],
+            kinds[0][4] + kinds[1][4]);
     return fails != 0;
 }
