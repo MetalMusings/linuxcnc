@@ -38,6 +38,10 @@ def programs():
 def run_one(planner, prog, work, override):
     d = os.path.join(work, "%s-%s-%g" % (planner, prog, override))
     os.makedirs(d, exist_ok=True)
+    # a position saved by an earlier run would start the machine there
+    for f in ("position.txt", "sim.var", "sim.var.bak", "samples.txt"):
+        if os.path.exists(os.path.join(d, f)):
+            os.remove(os.path.join(d, f))
     with open(os.path.join(HERE, "bench.ini.in")) as f:
         ini = f.read()
     subst = {"BENCHDIR": HERE, "VMAX": "%g" % VMAX, "AMAX": "%g" % AMAX,
