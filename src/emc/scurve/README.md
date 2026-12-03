@@ -1,16 +1,38 @@
-# scurvemod: a jerk limited trajectory planner
+# scurvemod: S-curve acceleration for LinuxCNC
 
-A planner module for coordinated motion that keeps every axis within its
-velocity, acceleration and jerk limits, blends corners within the G64 P
-tolerance and follows feed override, pause and abort without exceeding
-those limits.
+scurvemod is a jerk limited trajectory planner, loaded in place of the
+standard one. Acceleration ramps up and down smoothly (an S-curve speed
+profile) instead of switching on and off, which shakes the machine less.
+Every axis stays within its velocity, acceleration and jerk limits, also
+through corner blends, feed override, pause, abort and running backwards.
+Threading (G33, G76), rigid tapping (G33.1) and feed per revolution (G95)
+follow the spindle within the same limits. It has been tested on a plasma
+table (XY, EtherCAT) and on a lathe.
 
-## Using it
+## Quick start
+
+In the INI file, select the planner and give each axis a jerk limit
+(mm/s³, or in/s³):
 
     [TRAJ]
     TPMOD = scurvemod
 
-or `linuxcnc -t scurvemod config.ini`. The limits come from the INI:
+    [AXIS_X]
+    MAX_JERK = 100000
+
+`[TRAJ]MAX_LINEAR_JERK` sets the jerk for axes without their own
+`MAX_JERK`. A jerk 20 to 70 times `MAX_ACCELERATION` is a reasonable
+start; lower is smoother, higher is faster in short moves.
+
+In the G-code, use `G64 P<tolerance>`: corners are blended within that
+distance of the programmed path. `G64` without P has no tolerance and may
+round a corner over up to half of each move; `G61` stops exactly at each
+corner.
+
+## Limits
+
+The planner can also be chosen with `linuxcnc -t scurvemod config.ini`.
+The limits come from the INI:
 
 | limit        | from                                                         |
 |--------------|--------------------------------------------------------------|
