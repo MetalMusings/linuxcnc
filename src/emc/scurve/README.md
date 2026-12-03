@@ -23,11 +23,6 @@ one servo cycle, is taken as `MAX_ACCELERATION / servo period`, which
 gives the trapezoidal profile as the servo sees it. `PLANNER_TYPE` is not
 used by this module.
 
-## Not tested yet
-
-Spindle at-speed waits, locking indexers and synchronized digital and
-analog outputs (M62-M67) are implemented but not tested yet.
-
 ## How it works
 
 * `sc_prof.c`: one dimensional profiles of constant jerk phases. Ramps
@@ -65,6 +60,10 @@ analog outputs (M62-M67) are implemented but not tested yet.
 * Rigid tapping (G33.1) follows the spindle in, reverses it at the bottom,
   follows it out with its acceleration, reverses it again at the start
   and goes back to the start, all within the axis limits.
+* Feed moves after a spindle start or speed change wait for at-speed.
+  M62, M63, M67 change their outputs where the next move starts (where
+  the blend into it starts). A locking indexer move stops the motion,
+  unlocks the joint, waits for is-unlocked, moves and locks it again.
 * Joint interpolated moves (G53.4, G53.5, G53.7, G28.5, G30.5 on
   non-trivial kinematics) run the joints along their joint space line at
   the joint limits motion gives, stopping before and after; the pose
@@ -92,6 +91,8 @@ differences of positions against the limits. On a running LinuxCNC:
     tests/trajectory-bench/run.py -p tp0,tp1,sc
 
 compares the planners on the same programs (see its README). The
-LinuxCNC tests tests/motion/spindle-sync-scurve,
+LinuxCNC test tests/motion/scurve-io checks at-speed waits, the
+synchronized outputs and a locking indexer with this planner;
+tests/motion/spindle-sync-scurve,
 tests/motion/spindle-angle-offset, tests/ptp-robot and
 tests/twp-native-ptp pass with `TPMOD = scurvemod` added to their INI.

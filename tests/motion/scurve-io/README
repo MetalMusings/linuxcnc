@@ -1,0 +1,10 @@
+Spindle at-speed waits, a locking indexer and synchronized outputs with the
+jerk limited planner (TPMOD = scurvemod).
+
+Checks, at servo rate, that
+* the feed moves after a spindle start or speed change wait for at-speed,
+* M62/M63 and M67 change their outputs where the next move (or the blend
+  into it) starts, M64/M65 with the motion at rest,
+* a locking indexer move unlocks the joint, waits for is-unlocked, moves
+  only while unlocked, and locks again with the other axes at rest,
+* the axes stay within their velocity, acceleration and jerk limits.

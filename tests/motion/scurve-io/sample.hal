@@ -1,0 +1,27 @@
+# the spindle ramps up, see sim_spindle_encoder.hal: at-speed comes late
+setp limit_speed.maxv 2000
+
+# the locking indexer unlocks 0.2 s after it is asked to
+loadrt timedelay count=1
+addf timedelay.0 servo-thread
+setp timedelay.0.on-delay 0.2
+setp timedelay.0.off-delay 0.05
+net a-unlock joint.3.unlock => timedelay.0.in
+net a-unlocked timedelay.0.out => joint.3.is-unlocked
+net Apos joint.3.motor-pos-cmd => joint.3.motor-pos-fb
+
+loadrt sampler depth=16000 cfg=sfffbbfbbb
+setp sampler.0.enable 0
+addf sampler.0 servo-thread
+net line-number  motion.program-line   => sampler.0.pin.0
+# the planner's positions (axis.*.pos-cmd), not the joints': motion's
+# interpolation puts those a few cycles later
+net Xcmd axis.x.pos-cmd                => sampler.0.pin.1
+net Ycmd axis.y.pos-cmd                => sampler.0.pin.2
+net Acmd axis.a.pos-cmd                => sampler.0.pin.3
+net dout0 motion.digital-out-00        => sampler.0.pin.4
+net dout1 motion.digital-out-01        => sampler.0.pin.5
+net aout0 motion.analog-out-00         => sampler.0.pin.6
+net spindle-at-speed                   => sampler.0.pin.7
+net a-unlock                           => sampler.0.pin.8
+net a-unlocked                         => sampler.0.pin.9

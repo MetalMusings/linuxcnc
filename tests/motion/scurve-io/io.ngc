@@ -1,0 +1,20 @@
+(at-speed waits, synchronized outputs and a locking indexer, scurvemod)
+g21 g90 g64 p0.01
+g0 x0 y0
+s1000 m3
+g1 x10 f1200
+g1 x20
+m62 p0
+g1 x30
+m67 e0 q3.5
+g1 x40 y5
+m63 p0
+g1 x50 y5
+m64 p1
+s2000
+g1 x60 y5
+m65 p1
+g0 a90
+g1 x70 y0
+m5
+m2
