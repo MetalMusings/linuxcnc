@@ -1222,10 +1222,14 @@ static int trackOff(sc_run const *R, double tgt, double at, double t)
     ex.bound = bound;
     /* a plan that left out the target's acceleration (scPlanTrack, to
      * keep within the speed bounds) has the motion fall behind once done */
+    /* nor does a plan that a speed bound kept from the target: done and
+     * still off it, it plans again, under the bound of the run the motion
+     * is in by then */
     return ex.force
         || fabs(tgt - (ex.trk_tgt0 + tp * (ex.trk_vt + 0.5 * ex.trk_at * tp))) > syncTol()
         || fabs(at - ex.trk_at) > SC_SYNC_ATOL * R->A
         || (tp >= ex.prof.T && ex.prof.a1 != ex.trk_at)
+        || (tp >= ex.prof.T && fabs(tgt - ex.s) > 2.0 * syncTol())
         || bound;
 }
 
@@ -1292,6 +1296,11 @@ static int trackCycle(sc_cycle_in const *in, double t, sc_cycle_out *out)
     while (ex.s > runEnd(RN(ex.run)) && ex.run + 1 != r_tail) {
         ex.run++;
         RN(ex.run)->entered = 1;
+        /* the plan was made under the limits of the run before: past a
+         * blend that slowed the motion, this one may catch up faster */
+        if (RN(ex.run)->V != R->V || RN(ex.run)->A != R->A || RN(ex.run)->J != R->J) {
+            ex.force = 1;
+        }
     }
     overrunCheck(RN(ex.run), vt, t, out);
     return 1;

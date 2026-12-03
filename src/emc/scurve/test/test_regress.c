@@ -750,6 +750,100 @@ static void testThreadIntoTaper(void)
     }
 }
 
+/* a thread Z-5..-25 on into a long taper to X5 Z-45: the blend at the
+ * corner holds the motion back, and the taper, which allows more, has to
+ * catch up with the spindle again. A plan made under the blend's speed
+ * bound went on at that speed through the taper, the spindle being right
+ * where it had been expected, and the taper fell behind by millimetres. */
+static void testThreadCatchUp(void)
+{
+    static const double cs[][3] = {
+        /* rev/s, pitch, encoder counts */
+        {12.56, 2.28, 4096},
+        {7.28, 2.73, 4000},
+        {23.57, 1.63, 0},
+    };
+    unsigned k;
+    for (k = 0; k < sizeof(cs) / sizeof(cs[0]); k++) {
+        EmcPose p0, top, bot, bot2, out3;
+        sc_move_in m;
+        sc_cycle_in in;
+        sc_cycle_out out;
+        lim l;
+        long c;
+        int done = 0, nref = 0;
+        double ref = 0.0, dev = 0.0, pitch = cs[k][1];
+        memset(&p0, 0, sizeof(p0));
+        p0.tran.z = 10;
+        top = bot = bot2 = out3 = p0;
+        top.tran.z = -5;
+        bot.tran.z = -25;
+        bot2.tran.x = 5;
+        bot2.tran.z = -45;
+        out3.tran.x = 10;
+        out3.tran.z = -5;
+        memset(&sp, 0, sizeof(sp));
+        sp.cmd = sp.speed = cs[k][0];
+        sp.rate = 1e9;
+        sp.at_rev = 1;
+        sp.counts = cs[k][2];
+        sp.pos = 0.3;
+        setup(200, 2000, 50000, &p0);
+        memset(&m, 0, sizeof(m));
+        scGeomLine(&m.geom, &p0, &top);
+        m.id = 1;
+        m.canon_type = 2;
+        m.indexer_jnum = -1;
+        m.term_cond = TC_TERM_COND_PARABOLIC;
+        m.tolerance = 0.01;
+        m.vel = 100;
+        m.ini_maxvel = 200;
+        CHECK(scAddMove(&m) == 0, "add approach");
+        scGeomLine(&m.geom, &top, &bot);
+        m.id = 2;
+        m.vel = 0;
+        m.sync = TC_SYNC_POSITION;
+        m.uu_per_rev = pitch;
+        m.atspeed = 1;
+        CHECK(scAddMove(&m) == 0, "add thread");
+        scGeomLine(&m.geom, &bot, &bot2);
+        m.id = 3;
+        m.atspeed = 0;
+        CHECK(scAddMove(&m) == 0, "add taper");
+        scGeomLine(&m.geom, &bot2, &out3);
+        m.id = 4;
+        m.vel = 100;
+        m.sync = TC_SYNC_NONE;
+        m.uu_per_rev = 0;
+        CHECK(scAddMove(&m) == 0, "add retract");
+        spindleIn(&in);
+        limInit(&l, 200, 2000, 50000);
+        for (c = 0; c < 100000 && !done; c++) {
+            spStep();
+            scCycle(&in, &out);
+            limStep(&l, &out.pos);
+            done = out.done && c > 10;
+            /* the distance along the path less the spindle's turns: the
+             * same through the thread and the taper when they follow it;
+             * the spindle counts on from its index without a reset */
+            double x = out.pos.tran.x, z = out.pos.tran.z;
+            if (out.id == 2 && z < -10 && z > -20) {
+                ref += (-5 - z) - sp.pos * pitch;
+                nref++;
+            } else if (out.id == 3 && nref) {
+                double s = 20 + hypot(x, z + 25);
+                if (s > 28 && s < 35) {
+                    dev = fmax(dev, fabs(s - sp.pos * pitch - ref / nref));
+                }
+            }
+        }
+        CHECK(done && limOk(&l) && nref && dev < 0.01,
+                "thread catching up in a taper (%g rev/s, pitch %g): off the thread's phase by %.4f, "
+                "v %.4f a %.4f j %.4f%s", cs[k][0], pitch, dev, l.rv, l.ra, l.rj,
+                done ? "" : ", did not finish");
+    }
+}
+
 /* a G33.1 Z-5..-25 behind a spindle of rps counted counts a revolution,
  * that goes to rps2 at rate from Z-8 on the way in */
 static void tapBound(double V, double rps, double rps2, double rate, double pitch, double counts,
@@ -913,6 +1007,7 @@ int main(int argc, char **argv)
     testReversal();
     testThreadRipple();
     testThreadIntoTaper();
+    testThreadCatchUp();
     testTapSpeedBound();
     testSyncAfterDwell();
     if (verbose || failures) {
