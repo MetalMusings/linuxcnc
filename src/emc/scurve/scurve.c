@@ -63,7 +63,7 @@ void tpMotData(emcmot_status_t *pstatus, emcmot_config_t *pconfig)
 
 /* ------------------------------------------------------------ setup */
 
-static void readLimits(void)
+static void readLimits(TP_STRUCT const * const tp)
 {
     sc_axlim ax;
     int i;
@@ -74,6 +74,13 @@ static void readLimits(void)
         if (ax.jerk[i] <= 0.0 && emcmotStatus && emcmotStatus->jerk > 0.0) {
             /* no axis jerk set: the [TRAJ] jerk */
             ax.jerk[i] = emcmotStatus->jerk;
+        }
+        if (ax.acc[i] > 0.0 && tp->cycleTime > 0.0
+                && (ax.jerk[i] <= 0.0 || ax.jerk[i] > ax.acc[i] / tp->cycleTime)) {
+            /* no jerk limit (the [TRAJ] default is 1e9), or one higher than
+             * the servo can tell: full acceleration within a cycle, which
+             * is the trapezoidal profile as the servo sees it */
+            ax.jerk[i] = ax.acc[i] / tp->cycleTime;
         }
     }
     scSetAxisLimits(&ax);
@@ -314,7 +321,7 @@ static int queueMove(TP_STRUCT * const tp, sc_move_in *m, EmcPose end, int canon
     } else {
         m->syncdio.anychanged = 0;
     }
-    readLimits();
+    readLimits(tp);
     if (scAddMove(m) != 0) {
         return TP_ERR_FAIL;
     }
