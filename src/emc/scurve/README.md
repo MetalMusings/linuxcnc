@@ -45,10 +45,14 @@ implemented but not tested yet.
   bounds of its first three derivatives.
 * `sc_plan.c`: the queue. Corners within the tolerance get a quintic blend
   of up to half of each move. The path is cut into pieces, and pieces with
-  like limits form runs with zero acceleration between them. A backward
+  like limits form runs with zero acceleration between them, where one
+  run is faster than slowing down or speeding up at a knot between them. A backward
   pass keeps the highest speed at each run start that still stops at the
-  end of the queue; it only ever rises as moves are added, a move that
-  would lower it is laid out again with a stop or a smaller blend. Each
+  end of the queue. Rises are carried back a bounded number of runs per
+  cycle; a drop (a blend at the end of the queue can be a little harder to
+  pass than the stop it replaces) is carried back at once to the run the
+  motion is in, and a move the motion could no longer slow down for is
+  laid out again with a smaller blend or a stop. Each
   run is one profile from its start speed to the speed planned for its
   end, looking up to 24 runs ahead for feed changes. The per cycle
   executor follows the profile, and plans the rest of the run again from

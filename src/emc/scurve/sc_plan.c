@@ -32,9 +32,12 @@
 /* blends take this share of the tolerance */
 #define SC_TOL_SHARE 0.95
 /* a run takes a piece whose limits are no lower than these shares of
- * its own, or whose cap is higher only over a short stretch */
+ * its own, and only where that is faster than a knot between them: a
+ * lower cap while the run is short, a higher one over a short stretch,
+ * short being SC_JOIN_K times the ramp between the two speeds */
 #define SC_JOIN_V 0.85
 #define SC_JOIN_AJ 0.7
+#define SC_JOIN_K 1.0
 
 #define SC_BIG 1e30
 #define SC_NONE 0xffffffffu
@@ -148,8 +151,9 @@ static double hbCompute(unsigned r)
 }
 
 /* the backward pass: raise the speeds allowed at the run starts from
- * hb_from back, until one does not change. They only ever rise as moves
- * are added, so ones not yet raised are safe to plan with. */
+ * hb_from back, until one does not change. Ones not yet raised are lower
+ * than they may be, which is safe to plan with; a drop is carried back at
+ * once when the move is added (lowerBack). */
 static void hbWork(int budget)
 {
     while (hb_from != SC_NONE && budget-- > 0) {
@@ -290,14 +294,21 @@ static int joinRun(unsigned pi)
     if (A < SC_JOIN_AJ * R->A || J < SC_JOIN_AJ * R->J) {
         return 0;
     }
-    int excess = p->V > R->V / SC_JOIN_V;
     if (p->V < SC_JOIN_V * R->V) {
         return 0;
     }
-    if (excess) {
-        /* a higher cap only pays off over a stretch long enough to speed
-         * up into */
-        double l = 2.0 * scRamp(R->V, 0.0, R->V / SC_JOIN_V, mn(A, R->A), mn(J, R->J), 0);
+    double Am = mn(A, R->A), Jm = mn(J, R->J);
+    if (p->V < R->V * (1.0 - 1e-9)) {
+        /* a lower cap slows the whole run down: only worth it while the
+         * run is shorter than slowing down for the piece and back up */
+        if (R->D > SC_JOIN_K * scRamp(p->V, 0.0, R->V, Am, Jm, 0)) {
+            return 0;
+        }
+        R->excess = 0.0;
+    } else if (p->V > R->V * (1.0 + 1e-9)) {
+        /* a higher cap is wasted in the run: only while the stretch above
+         * the run's speed is too short to speed up and back down in */
+        double l = SC_JOIN_K * scRamp(R->V, 0.0, mn(p->V, R->V / SC_JOIN_V), Am, Jm, 0);
         if (R->excess + p->L > l) {
             return 0;
         }
@@ -449,6 +460,63 @@ static void restore(sc_move *pm)
     }
 }
 
+/* runs whose allowed start speed one added move may lower, at most */
+#define SC_LOWER_MAX 64
+
+static struct {
+    unsigned r;
+    double hb;
+} lowered[SC_LOWER_MAX];
+static int nlowered;
+
+static void unlower(void)
+{
+    while (nlowered > 0) {
+        nlowered--;
+        RN(lowered[nlowered].r)->Hb = lowered[nlowered].hb;
+    }
+}
+
+/*
+ * A move added at the end can lower the speed allowed at the start of the
+ * old last run lr: a blend shortens that run and is passed at the blend's
+ * speed, which can be a little harder than stopping at its end was. Carry
+ * the drop back to the run the motion is in, and see that the motion can
+ * still keep to it; 0 if so.
+ */
+static int lowerBack(unsigned lr)
+{
+    unsigned stop = ex.run != SC_NONE ? ex.run + 1 : r_head;
+    unsigned r = lr;
+    int reached = r == stop;
+    while (r != stop && r != r_head) {
+        r--;
+        double h = hbCompute(r);
+        if (h >= RN(r)->Hb) {
+            break;
+        }
+        if (nlowered == SC_LOWER_MAX) {
+            return -1;
+        }
+        lowered[nlowered].r = r;
+        lowered[nlowered].hb = RN(r)->Hb;
+        nlowered++;
+        RN(r)->Hb = h;
+        reached = r == stop;
+    }
+    if (ex.run != SC_NONE && reached) {
+        /* the end of the run the motion is in has a lower speed allowed:
+         * it has to be able to slow down to it */
+        sc_run const *R = RN(ex.run);
+        double vlow = scReachDown(ex.v, ex.a, runEnd(R) - ex.s, R->A, R->J);
+        if (vlow < 0.0 || vlow > hbNext(ex.run) * (1.0 + 1e-9) + 1e-12) {
+            return -1;
+        }
+        ex.force = 1;
+    }
+    return 0;
+}
+
 /* lay out move m after pm with the given junction; 0 if it holds */
 static int layOut(unsigned mi, sc_move *pm, int junction, double h, int may_join)
 {
@@ -493,8 +561,10 @@ static int layOut(unsigned mi, sc_move *pm, int junction, double h, int may_join
         }
     }
     if (lr != SC_NONE) {
-        /* the plans made assume the speed at its start does not drop */
-        if (RN(lr)->Hb < hb_old * (1.0 - 1e-9) - 1e-12) {
+        int force = 0;
+        nlowered = 0;
+        if (RN(lr)->Hb < hb_old * (1.0 - 1e-9) - 1e-12 && ex.run != lr && lowerBack(lr) != 0) {
+            unlower();
             restore(pm);
             return -1;
         }
@@ -503,9 +573,13 @@ static int layOut(unsigned mi, sc_move *pm, int junction, double h, int may_join
             sc_run const *R = RN(lr);
             double vlow = scReachDown(ex.v, ex.a, R->S0 + R->D - ex.s, R->A, R->J);
             if (vlow < 0.0 || vlow > hbNext(lr) * (1.0 + 1e-9) + 1e-12) {
+                unlower();
                 restore(pm);
                 return -1;
             }
+            force = 1;
+        }
+        if (force) {
             ex.force = 1;
         }
         if (lr != r_head) {
@@ -647,22 +721,13 @@ static int planFrom(unsigned r, double s, double v, double a, sc_cycle_in const 
 #endif
         return -1;
     }
+    /* above the speed allowed at its end only by rounding, which the
+     * runs after take up the same way; anything more is a planner bug */
     double v1 = mx(vt, vlow * (1.0 + 1e-9) + 1e-12);
-    if (v1 > hbn * (1.0 + 1e-9) + 1e-9) {
-#ifdef SC_DEBUG
-        sc_print("planFrom fail: r %u s %f v %.9f a %.6f D %.9f vt %.9f vlow %.9f hbn %.9f A %f J %f Hb_r %.9f last %d\n",
-                r, s, v, a, D, vt, vlow, hbn, R->A, R->J, R->Hb, r + 1 == r_tail);
-#endif
-        return -1;
+    if (v1 > hbn * (1.0 + 1e-6) + 1e-9) {
+        sc_print("scurve: run at %f ends at %f, over the %f allowed\n", R->S0, v1, hbn);
     }
-    int res = scPlanRun(v, a, v1, D, mx(vtop, v1), R->A, R->J, p);
-#ifdef SC_DEBUG
-    if (res) {
-        sc_print("planFrom fail2: r %u s %f v %.9f a %.6f D %.9f vt %.9f vlow %.9f v1 %.9f hbn %.9f A %f J %f Hb_r %.9f last %d ramp %.12f\n",
-                r, s, v, a, D, vt, vlow, v1, hbn, R->A, R->J, R->Hb, r + 1 == r_tail, scRamp(v, a, v1, R->A, R->J, 0));
-    }
-#endif
-    return res;
+    return scPlanRun(v, a, v1, D, mx(vtop, v1), R->A, R->J, p);
 }
 
 static int replan(sc_cycle_in const *in)
@@ -711,6 +776,17 @@ static int gatesOpen(unsigned r, sc_cycle_in const *in)
     return 1;
 }
 
+/* stop as fast as the limits allow, the last resort when no profile fits
+ * what is left of the run: the stop may run on into the runs after */
+static void haltHere(sc_run const *R)
+{
+    sc_print("scurve: no plan at %f, v %f a %f: stopping\n", ex.s, ex.v, ex.a);
+    scPlanHalt(ex.v, ex.a, R->A, R->J, &ex.prof);
+    ex.prof_s0 = ex.s;
+    ex.prof_t = 0.0;
+    ex.force = 0;
+}
+
 /* start run r from the motion's state at its start */
 static int enterRun(unsigned r, sc_cycle_in const *in)
 {
@@ -722,14 +798,11 @@ static int enterRun(unsigned r, sc_cycle_in const *in)
     ex.waiting = 0;
     R->entered = 1;
     ex.run = r;
-    ex.s = R->S0;
-    ex.a = 0.0;
+    /* the motion goes on from where it is: at the start of the run, or
+     * past it when a halt overran the run before */
+    ex.s = mx(ex.s, R->S0);
     if (replan(in) != 0) {
-        /* rounding: the end speed of the run before is a hair too high */
-        sc_print("scurve: no plan for run at %f, v %f\n", R->S0, ex.v);
-        scPlanHalt(ex.v, 0.0, R->A, R->J, &ex.prof);
-        ex.prof_s0 = ex.s;
-        ex.prof_t = 0.0;
+        haltHere(R);
     }
     return 0;
 }
@@ -831,8 +904,8 @@ void scCycle(sc_cycle_in const *in, sc_cycle_out *out)
             || fabs(cap - ex.cap_planned) > 2e-3 * mx(cap, ex.cap_planned) + 1e-9
             || (ex.end_bound && hbNext(ex.run) > ex.hb_planned * (1.0 + 1e-4) + 1e-9);
         if (again && replan(in) != 0 && ex.force) {
-            sc_print("scurve: lost the plan at %f\n", ex.s);
-            ex.force = 0;
+            /* the old profile is for a run that changed */
+            haltHere(RN(ex.run));
         }
     }
 
@@ -852,6 +925,7 @@ void scCycle(sc_cycle_in const *in, sc_cycle_out *out)
             continue;
         }
         double nt = ex.prof_t + t;
+        sc_run const *R = RN(ex.run);
         if (ex.prof.halt || nt <= ex.prof.T) {
             double ds;
             ex.prof_t = mn(nt, ex.prof.T);
@@ -860,15 +934,34 @@ void scCycle(sc_cycle_in const *in, sc_cycle_out *out)
             if (ex.prof.halt && ex.prof_t >= ex.prof.T) {
                 ex.v = ex.a = ex.j = 0.0;
             }
+            if (ex.s > runEnd(R) + 1e-12) {
+                /* a halt ran past the end of the run: on into the next */
+                if (ex.run + 1 == r_tail) {
+                    sc_print("scurve: stopped %g past the end\n", ex.s - runEnd(R));
+                    ex.s = runEnd(R);
+                    ex.v = ex.a = ex.j = 0.0;
+                    ex.run = SC_NONE;
+                } else if (enterRun(ex.run + 1, in) != 0) {
+                    ex.run = SC_NONE;
+                    ex.v = ex.a = 0.0;
+                }
+            }
             break;
         }
-        /* the profile ends within this cycle, at the end of the run */
+        /* the profile ends within this cycle, which is at the end of the
+         * run unless it was not planned to it */
         t = nt - ex.prof.T;
-        sc_run const *R = RN(ex.run);
-        ex.s = runEnd(R);
+        ex.s = ex.prof_s0 + ex.prof.D;
         ex.v = ex.prof.v1;
         ex.a = 0.0;
+        if (ex.s < runEnd(R) - 1e-9) {
+            if (replan(in) != 0) {
+                haltHere(R);
+            }
+            continue;
+        }
         if (ex.run + 1 == r_tail) {
+            ex.s = runEnd(R);
             ex.v = 0.0;
             ex.j = 0.0;
             ex.run = SC_NONE;
