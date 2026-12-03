@@ -37,6 +37,98 @@ static double (*_axis_get_jerk_limit)(int);
 static int joints_n;
 static double joints_now[EMCMOT_MAX_JOINTS];
 
+/* ---------------------------------------------------------- monitor */
+
+/* Checks the positions the planner gives, cycle by cycle, against the
+ * axis limits it keeps to, and the thread's error against the spindle,
+ * on HAL pins: a planner error shows on a running machine too. */
+static struct {
+    hal_uint_t limit_count;     /* cycles an axis went over a limit */
+    hal_real_t vel_ratio;       /* highest share of a limit seen */
+    hal_real_t acc_ratio;
+    hal_real_t jerk_ratio;
+    hal_real_t sync_err;        /* the thread's error now, 0 when not following */
+    hal_real_t sync_err_max;    /* and its largest size */
+    hal_bool_t reset;           /* clears the counts and maxima */
+} *mon;
+static int mon_ok;
+static unsigned mon_count;
+static double mon_v, mon_a, mon_j, mon_e;
+static sc_axlim mon_ax;
+static double mon_h[3][SC_NAX];
+static int mon_n;               /* positions in mon_h that follow on */
+static int mon_told;
+
+static void monForget(void)
+{
+    mon_n = 0;
+}
+
+static void monStep(sc_cycle_out const *out, double dt)
+{
+    sc_vec p;
+    double rv = 0.0, ra = 0.0, rj = 0.0;
+    int i, ax = -1;
+    char what = 0;
+    if (!mon_ok || dt <= 0.0) {
+        return;
+    }
+    if (hal_get_bool(mon->reset)) {
+        mon_count = 0;
+        mon_v = mon_a = mon_j = mon_e = 0.0;
+        mon_told = 0;
+    }
+    if (out->tracking && fabs(out->sync_err) > mon_e) {
+        mon_e = fabs(out->sync_err);
+    }
+    hal_set_real(mon->sync_err, out->tracking ? out->sync_err : 0.0);
+    hal_set_real(mon->sync_err_max, mon_e);
+    if (out->njoints > 0) {
+        /* the joints keep to their own limits there */
+        monForget();
+        return;
+    }
+    scVecFromPose(&p, &out->pos);
+    for (i = 0; i < SC_NAX && mon_n >= 3; i++) {
+        double d1 = p.v[i] - mon_h[0][i];
+        double d2 = d1 - (mon_h[0][i] - mon_h[1][i]);
+        double d3 = d2 - (mon_h[0][i] - 2.0 * mon_h[1][i] + mon_h[2][i]);
+        double v = mon_ax.vel[i] > 0.0 ? fabs(d1) / dt / mon_ax.vel[i] : 0.0;
+        double a = mon_ax.acc[i] > 0.0 ? fabs(d2) / (dt * dt) / mon_ax.acc[i] : 0.0;
+        double j = mon_ax.jerk[i] > 0.0 ? fabs(d3) / (dt * dt * dt) / mon_ax.jerk[i] : 0.0;
+        if (v > rv) rv = v;
+        if (a > ra) ra = a;
+        if (j > rj) rj = j;
+        if (ax < 0 && (v > 1.0 + 1e-6 || a > 1.0 + 1e-4 || j > 1.0 + 1e-3)) {
+            ax = i;
+            what = v > 1.0 + 1e-6 ? 'v' : a > 1.0 + 1e-4 ? 'a' : 'j';
+        }
+    }
+    if (rv > mon_v) mon_v = rv;
+    if (ra > mon_a) mon_a = ra;
+    if (rj > mon_j) mon_j = rj;
+    if (ax >= 0) {
+        mon_count++;
+        if (!mon_told) {
+            rtapi_print_msg(RTAPI_MSG_ERR, "scurvemod: axis %d over its %s limit "
+                    "(velocity %.3f, acceleration %.3f, jerk %.3f of it) in move %d\n",
+                    ax, what == 'v' ? "velocity" : what == 'a' ? "acceleration" : "jerk",
+                    rv, ra, rj, out->id);
+            mon_told = 1;
+        }
+    }
+    hal_set_uint(mon->limit_count, mon_count);
+    hal_set_real(mon->vel_ratio, mon_v);
+    hal_set_real(mon->acc_ratio, mon_a);
+    hal_set_real(mon->jerk_ratio, mon_j);
+    memcpy(mon_h[2], mon_h[1], sizeof(mon_h[0]));
+    memcpy(mon_h[1], mon_h[0], sizeof(mon_h[0]));
+    memcpy(mon_h[0], p.v, sizeof(mon_h[0]));
+    if (mon_n < 3) {
+        mon_n++;
+    }
+}
+
 void tpMotFunctions(void (*pDioWrite)(int, char)
                    ,void (*pAioWrite)(int, double)
                    ,void (*pSetRotaryUnlock)(int, int)
@@ -84,6 +176,7 @@ static void readLimits(TP_STRUCT const * const tp)
         }
     }
     scSetAxisLimits(&ax);
+    mon_ax = ax;
     scSetMaxFeedScale(emcmotConfig ? emcmotConfig->maxFeedScale : 1.0);
 }
 
@@ -119,6 +212,7 @@ int tpClearDIOs(TP_STRUCT * const tp)
 int tpClear(TP_STRUCT * const tp)
 {
     scReset(&tp->currentPos);
+    monForget();
     joints_n = 0;
     tp->goalPos = tp->currentPos;
     tp->queue_end_joints_valid = 0;
@@ -275,6 +369,7 @@ int tpSetPos(TP_STRUCT * const tp, EmcPose const * const pos)
     if (scDepth() == 0) {
         scReset(pos);
     }
+    monForget();
     return TP_ERR_OK;
 }
 
@@ -287,6 +382,7 @@ int tpAddCurrentPos(TP_STRUCT * const tp, EmcPose const * const disp)
         return TP_ERR_INVALID;
     }
     emcPoseSelfAdd(&tp->currentPos, disp);
+    monForget();
     return TP_ERR_OK;
 }
 
@@ -586,6 +682,7 @@ int tpRunCycle(TP_STRUCT * const tp, long period)
     in.scale_spindle = scaleSpindle;
 
     scCycle(&in, &out);
+    monStep(&out, tp->cycleTime);
 
     joints_n = out.njoints;
     if (out.njoints > 0) {
@@ -617,7 +714,8 @@ int tpRunCycle(TP_STRUCT * const tp, long period)
          * joints put it, which motion worked out last cycle */
         tp->currentPos = emcmotStatus->carte_pos_cmd;
         scReset(&tp->currentPos);
-            tp->queue_end_joints_valid = 0;
+        monForget();
+        tp->queue_end_joints_valid = 0;
     }
     tp->depth = out.depth;
     tp->activeDepth = out.active_depth;
@@ -897,6 +995,20 @@ int rtapi_app_main(void)
         rtapi_print_msg(RTAPI_MSG_ERR, "scurvemod: hal_init() failed\n");
         return -1;
     }
+    mon = hal_malloc(sizeof(*mon));
+    if (!mon
+            || hal_pin_new_uint(comp_id, HAL_OUT, &mon->limit_count, 0, "scurvemod.limit-count")
+            || hal_pin_new_real(comp_id, HAL_OUT, &mon->vel_ratio, 0.0, "scurvemod.vel-ratio-max")
+            || hal_pin_new_real(comp_id, HAL_OUT, &mon->acc_ratio, 0.0, "scurvemod.acc-ratio-max")
+            || hal_pin_new_real(comp_id, HAL_OUT, &mon->jerk_ratio, 0.0, "scurvemod.jerk-ratio-max")
+            || hal_pin_new_real(comp_id, HAL_OUT, &mon->sync_err, 0.0, "scurvemod.sync-error")
+            || hal_pin_new_real(comp_id, HAL_OUT, &mon->sync_err_max, 0.0, "scurvemod.sync-error-max")
+            || hal_pin_new_bool(comp_id, HAL_IN, &mon->reset, 0, "scurvemod.reset-max")) {
+        rtapi_print_msg(RTAPI_MSG_ERR, "scurvemod: could not make its pins\n");
+        hal_exit(comp_id);
+        return -1;
+    }
+    mon_ok = 1;
     hal_ready(comp_id);
     return 0;
 }

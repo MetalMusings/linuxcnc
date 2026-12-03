@@ -45,6 +45,35 @@ one servo cycle, is taken as `MAX_ACCELERATION / servo period`, which
 gives the trapezoidal profile as the servo sees it. `PLANNER_TYPE` is not
 used by this module.
 
+On a kinematics that is not the identity, canon lowers each move's
+velocity and acceleration to what the joints can follow; the jerk comes
+down in the same ratio.
+
+`G64` without P sets no tolerance: a blend then takes up to half of each
+move, which cuts a corner less than the standard planner does. A change
+of pitch between two threading moves stops at the change; the thread
+stays in step, and the motion catches up with the spindle after it.
+
+## Monitor pins
+
+The module checks the positions it gives, every cycle, against the axis
+limits, and reports on HAL pins:
+
+| pin                          | dir | meaning                                          |
+|------------------------------|-----|--------------------------------------------------|
+| `scurvemod.limit-count`      | out | cycles an axis went over a velocity, acceleration or jerk limit |
+| `scurvemod.vel-ratio-max`    | out | the highest axis velocity seen, as a share of its limit |
+| `scurvemod.acc-ratio-max`    | out | the same for the acceleration                   |
+| `scurvemod.jerk-ratio-max`   | out | the same for the jerk                           |
+| `scurvemod.sync-error`       | out | while following the spindle in a thread, once caught up with it: the motion's distance ahead of where the spindle puts it, else 0 |
+| `scurvemod.sync-error-max`   | out | its largest size                                 |
+| `scurvemod.reset-max`        | in  | clears the count and the maxima while true       |
+
+`limit-count` should stay 0; the first time it does not, the module
+prints which axis and limit to the log. The ratios read 1.0 at the
+limits (the jerk a little over, from rounding). Joint interpolated moves
+are left out: their joints keep to the joint limits.
+
 ## How it works
 
 * `sc_prof.c`: one dimensional profiles of constant jerk phases. Ramps

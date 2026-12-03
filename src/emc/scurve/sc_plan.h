@@ -100,6 +100,8 @@ typedef struct {
     int done;               /* nothing queued and at rest */
     int abort_done;         /* an abort finished this cycle */
     int spindle_sync;       /* following a spindle by position */
+    int tracking;           /* following it now, caught up with it */
+    double sync_err;        /* then the motion's distance ahead of the spindle's target */
     int wait_atspeed;       /* 1 + the id of a move waiting for at-speed, or 0 */
     int wait_index;         /* 1 + the id of a move waiting for the index, or 0 */
     int sync_overrun;       /* 1 + the spindle a synchronized move cannot keep up with */

@@ -59,6 +59,9 @@
 #define SC_SYNC_ATOL 0.02
 /* a spindle the axes cannot keep up with this long is reported */
 #define SC_OVERRUN_TIME 0.1
+/* the tracking counts as caught up within this share of a revolution,
+ * and of the spindle's speed */
+#define SC_LOCK_REV 0.01
 /* a rigid tap may run on this many revolutions past either end */
 #define SC_TAP_OVER 10.0
 
@@ -160,6 +163,7 @@ static struct {
     double vrev;            /* spindle speed, revolutions per second */
     double vrev_steady;     /* the same over the longer span */
     int bound;              /* the tracking is planned again near the speed bound */
+    int locked;             /* the tracking has come within reach of the target */
     double arev_steady;     /* and the acceleration from it */
     double arev;            /* spindle acceleration, revolutions per second squared */
     double trk_tgt0, trk_vt, trk_at; /* the target, its speed and acceleration when the
@@ -1945,6 +1949,23 @@ void scCycle(sc_cycle_in const *in, sc_cycle_out *out)
         ex.synced = 0;
     }
     out->spindle_sync = ex.synced;
+    if (ex.mode == EX_TRACK && ex.run != SC_NONE && !ex.rev) {
+        /* how far the motion is from where the spindle puts it, once it
+         * has caught up with it, at its speed: the target from the spindle read at the
+         * start of the cycle, the motion's position at its end */
+        double e = ex.s - syncTarget() - ex.vrev * ex.sync_upr * in->dt;
+        double vt = ex.vrev * ex.sync_upr;
+        if (fabs(e) <= SC_LOCK_REV * fabs(ex.sync_upr)
+                && fabs(ex.v - vt) <= SC_LOCK_REV * fabs(vt) + 1e-9) {
+            ex.locked = 1;
+        }
+        if (ex.locked) {
+            out->tracking = 1;
+            out->sync_err = e;
+        }
+    } else {
+        ex.locked = 0;
+    }
     out->wait_atspeed = ex.atspeed_wait;
     out->wait_index = ex.index_wait ? 1 + ex.index_id : 0;
     if (jend_pending && !out->joint_end_valid) {
