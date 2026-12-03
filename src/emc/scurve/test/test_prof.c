@@ -125,6 +125,43 @@ static void testReachDown(void)
     }
 }
 
+/* the tracking profile ends on the target, at its speed, within the limits */
+static void testTrack(void)
+{
+    int k, n;
+    for (k = 0; k < 20000; k++) {
+        double A = urand(10, 5000), J = urand(100, 1e6);
+        double V = urand(1, 300);
+        double vmin = k % 2 ? -V : 0.0;
+        double v0 = urand(vmin, V), vt = urand(vmin, V);
+        double at = k % 5 < 2 ? urand(-0.5 * A, 0.5 * A) : 0.0;
+        double a0 = k % 3 ? at : at + urand(-1, 1) * (A - fabs(at));
+        double e = (k % 4 ? 1e-3 : 1.0) * urand(-V, V) * urand(0, 0.5);
+        sc_prof p;
+        scPlanTrack(v0, a0, e, vt, at, vmin, V, A, J, &p);
+        double s, v, a, j;
+        scProfEval(&p, p.T, &s, &v, &a, 0);
+        double T = p.T;
+        double want = e + T * (vt + 0.5 * at * T);
+        CHECK(fabs(v - (vt + at * T)) < 1e-6 * (1 + fabs(vt) + fabs(at) * T),
+                "track ends at %g want %g", v, vt + at * T);
+        CHECK(fabs(a - at) < 1e-6 * A, "track end a %g want %g", a, at);
+        CHECK(fabs(s - want) < 1e-6 * (1 + fabs(e) + fabs(want)), "track ends %g off the target",
+                s - want);
+        double vz = v0 + 0.5 * a0 * fabs(a0) / J;
+        for (n = 0; n <= 500; n++) {
+            scProfEval(&p, p.T * n / 500, &s, &v, &a, &j);
+            CHECK(fabs(a) <= A * (1 + 1e-9) + 1e-9, "track |a| %g > %g", a, A);
+            CHECK(fabs(j) <= J * (1 + 1e-9), "track |j| %g > %g", j, J);
+            if (at == 0.0) {
+                CHECK(v <= fmax(V, fmax(v0, vz)) * (1 + 1e-9) + 1e-9, "track v %g > %g", v, V);
+                CHECK(v >= fmin(vmin, fmin(v0, vz)) * (1 + 1e-9) - 1e-9, "track v %g < %g", v,
+                        vmin);
+            }
+        }
+    }
+}
+
 int main(void)
 {
     srand(1);
@@ -132,6 +169,7 @@ int main(void)
     testReachUp();
     testPlanRun();
     testReachDown();
+    testTrack();
     printf("%s: %d failures\n", fails ? "FAIL" : "ok", fails);
     return fails != 0;
 }

@@ -42,6 +42,7 @@ static void profInit(sc_prof *p, double v0, double a0)
     p->T = 0.0;
     p->D = 0.0;
     p->v1 = v0;
+    p->a1 = 0.0;
     p->halt = 0;
 }
 
@@ -59,10 +60,12 @@ void scProfEval(sc_prof const *p, double t, double *s, double *v, double *a, dou
         t -= T;
     }
     if (t > 0.0) {
-        /* past the end: on at the end speed */
+        /* past the end: on at the end speed, or with the acceleration of
+         * the target it tracks */
         jj = 0.0;
-        aa = 0.0;
-        ss += vv * t;
+        aa = p->a1;
+        ss += t * (vv + 0.5 * aa * t);
+        vv += aa * t;
     }
     *s = ss;
     *v = vv;
@@ -264,4 +267,73 @@ void scPlanHalt(double v0, double a0, double A, double J, sc_prof *p)
     p->D = scRamp(v0, a0, 0.0, A, J, p);
     p->v1 = 0.0;
     p->halt = 1;
+}
+
+/* how much a ramp to vp and on to vt gets ahead of a target moving at vt */
+static double trackArea(double v0, double a0, double vp, double vt, double A, double J)
+{
+    sc_prof q;
+    profInit(&q, v0, a0);
+    double d = scRamp(v0, a0, vp, A, J, &q);
+    d += scRamp(vp, 0.0, vt, A, J, &q);
+    return d - vt * q.T;
+}
+
+void scPlanTrack(double v0, double a0, double e, double vt, double at, double vmin,
+        double vmax, double A, double J, sc_prof *p)
+{
+    double vp, hold = 0.0;
+    int k;
+    /* seen from the target: speeds and accelerations less the target's,
+     * which leaves the jerk as it is; the acceleration the target takes
+     * is not there to change speed with */
+    double w0 = v0 - vt, b0 = a0 - at;
+    double wmin = vmin - vt, wmax = vmax - vt;
+    double Ar = A - fabs(at);
+    if (Ar < 0.05 * A) {
+        Ar = 0.05 * A;
+    }
+    profInit(p, v0, a0);
+    p->a1 = at;
+    if (wmax <= 0.0 || wmin >= 0.0) {
+        /* faster or slower than the bounds: on at the bound */
+        double vb = wmax <= 0.0 ? vmax : vmin;
+        p->a1 = 0.0;
+        p->D = scRamp(v0, a0, vb, A, J, p);
+        p->v1 = vb;
+        return;
+    }
+    double ahi = trackArea(w0, b0, wmax, 0.0, Ar, J);
+    double alo = trackArea(w0, b0, wmin, 0.0, Ar, J);
+    if (e >= ahi) {
+        vp = wmax;
+        hold = (e - ahi) / wmax;
+    } else if (e <= alo) {
+        vp = wmin;
+        hold = (alo - e) / -wmin;
+    } else {
+        /* the area grows with the peak speed */
+        double lo = wmin, hi = wmax;
+        for (k = 0; k < SC_BISECT && hi - lo > 1e-12 * (1.0 + fabs(hi) + fabs(lo)); k++) {
+            double mid = 0.5 * (lo + hi);
+            if (trackArea(w0, b0, mid, 0.0, Ar, J) <= e) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        vp = 0.5 * (lo + hi);
+    }
+    /* the phases seen from the target, which are the motion's own */
+    scRamp(w0, b0, vp, Ar, J, p);
+    if (hold > 0.0) {
+        addPhase(p, hold, 0.0);
+    }
+    scRamp(vp, 0.0, 0.0, Ar, J, p);
+    double s, v, a;
+    p->a1 = 0.0;
+    scProfEval(p, p->T, &s, &v, &a, 0);
+    p->a1 = at;
+    p->D = s;
+    p->v1 = v;
 }

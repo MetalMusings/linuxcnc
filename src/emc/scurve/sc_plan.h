@@ -26,8 +26,21 @@
 #include "sc_prof.h"
 #include "../tp/tc_types.h"
 
+/* kinds of move */
+enum {
+    SC_MOVE_PATH = 0,       /* a line or an arc of the path */
+    SC_MOVE_JOINT,          /* joint interpolated: the joints run together from
+                             * jstart to jend; geom is the chord between the
+                             * world poses, with the joint space length as its
+                             * parameter */
+    SC_MOVE_TAP             /* rigid tap: in along geom following the spindle,
+                             * out again after reversing it, and back to the
+                             * start */
+};
+
 typedef struct {
     sc_geom geom;
+    int kind;
     int id;
     struct state_tag_t tag;
     int canon_type;
@@ -39,9 +52,16 @@ typedef struct {
     double vel;             /* requested feed */
     double ini_maxvel;      /* highest feed the machine allows for it */
     double vlimit_scale;    /* share of the max velocity slider, 0 for none */
-    int sync;               /* TC_SYNC_NONE or TC_SYNC_VELOCITY */
+    int sync;               /* TC_SYNC_NONE, _VELOCITY or _POSITION */
     double uu_per_rev;
+    int spindle;            /* the spindle it is synchronized to */
+    double angle_offset;    /* position sync: revolutions past the index it starts at */
+    double tap_scale;       /* rigid tap: spindle speed out against in */
     syncdio_t syncdio;
+    /* joint interpolated move */
+    int njoints;
+    double jstart[EMCMOT_MAX_JOINTS], jend[EMCMOT_MAX_JOINTS];
+    double jv, ja, jj;      /* the joint limits along its joint space length */
 } sc_move_in;
 
 typedef struct {
@@ -55,6 +75,11 @@ typedef struct {
     void (*set_unlock)(int joint, int unlock);
     int (*is_unlocked)(int joint);
     void (*toggle_dio)(syncdio_t *dio);
+    /* spindle s, for position synchronized moves */
+    double (*spindle_revs)(int s);          /* position in revolutions, signed by direction */
+    int (*index_pending)(int s);            /* the index asked for has not been seen */
+    void (*request_index)(int s);
+    void (*scale_spindle)(int s, double f); /* rigid tap reversals */
 } sc_cycle_in;
 
 typedef struct {
@@ -73,6 +98,14 @@ typedef struct {
     int active_depth;
     int done;               /* nothing queued and at rest */
     int abort_done;         /* an abort finished this cycle */
+    int spindle_sync;       /* following a spindle by position */
+    int sync_overrun;       /* 1 + the spindle a synchronized move cannot keep up with */
+    double sync_overrun_by; /* by how much, units per second */
+    int njoints;            /* a joint interpolated move is under way: its joints */
+    double joints[EMCMOT_MAX_JOINTS];
+    int joint_end_valid;    /* one finished, or an abort stopped in one: its last joints */
+    double joint_end[EMCMOT_MAX_JOINTS];
+    int joint_abort;        /* the abort stopped in a joint interpolated move */
 } sc_cycle_out;
 
 /* forget everything, at rest at pos */
@@ -88,5 +121,7 @@ int scDepth(void);
 int scIsMoving(void);
 /* the end of the last move queued, or where the motion is */
 void scGoal(EmcPose *pos);
+/* joint interpolated moves queued, the one under way included */
+int scJointMoves(void);
 
 #endif

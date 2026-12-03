@@ -6,9 +6,7 @@
 *   is in sc_plan.c, the geometry in sc_geom.c and the one dimensional
 *   profiles in sc_prof.c.
 *
-*   Not supported yet, and refused when queued: spindle position
-*   synchronized moves (G33, G33.1, G76), joint interpolated moves and
-*   running the program backwards.
+*   Not supported yet: running the program backwards.
 *
 * License: GPL Version 2
 * System: Linux
@@ -36,6 +34,10 @@ static int (*_GetRotaryIsUnlocked)(int);
 static double (*_axis_get_vel_limit)(int);
 static double (*_axis_get_acc_limit)(int);
 static double (*_axis_get_jerk_limit)(int);
+
+/* the joints of the joint interpolated move under way */
+static int joints_n;
+static double joints_now[EMCMOT_MAX_JOINTS];
 
 void tpMotFunctions(void (*pDioWrite)(int, char)
                    ,void (*pAioWrite)(int, double)
@@ -119,6 +121,7 @@ int tpClearDIOs(TP_STRUCT * const tp)
 int tpClear(TP_STRUCT * const tp)
 {
     scReset(&tp->currentPos);
+    joints_n = 0;
     tp->goalPos = tp->currentPos;
     tp->queue_end_joints_valid = 0;
     tp->joint_end_valid = 0;
@@ -291,13 +294,6 @@ int tpAddCurrentPos(TP_STRUCT * const tp, EmcPose const * const disp)
 
 /* ------------------------------------------------------------ queueing */
 
-static int refuse(TP_STRUCT const * const tp, char const *what)
-{
-    rtapi_print_msg(RTAPI_MSG_ERR, "scurve: %s is not supported yet (line %d)\n", what,
-            tp->nextId);
-    return TP_ERR_FAIL;
-}
-
 static int queueMove(TP_STRUCT * const tp, sc_move_in *m, EmcPose end, int canon_type,
         double vel, double ini_maxvel, double vlimit_scale, unsigned char enables,
         char atspeed, int indexer_jnum, struct state_tag_t tag)
@@ -315,6 +311,8 @@ static int queueMove(TP_STRUCT * const tp, sc_move_in *m, EmcPose end, int canon
     m->vlimit_scale = vlimit_scale;
     m->sync = tp->synchronized;
     m->uu_per_rev = tp->uu_per_rev;
+    m->spindle = tp->spindle.spindle_num;
+    m->angle_offset = tp->spindle.pending_offset;
     if (tp->syncdio.anychanged) {
         m->syncdio = tp->syncdio;
         tpClearDIOs(tp);
@@ -327,6 +325,13 @@ static int queueMove(TP_STRUCT * const tp, sc_move_in *m, EmcPose end, int canon
     }
     tp->goalPos = end;
     tp->queue_end_joints_valid = 0;
+    if (m->kind == SC_MOVE_JOINT) {
+        int i;
+        for (i = 0; i < EMCMOT_MAX_JOINTS; i++) {
+            tp->queue_end_joints[i] = m->jend[i];
+        }
+        tp->queue_end_joints_valid = 1;
+    }
     tp->done = 0;
     tp->depth = scDepth();
     tp->nextId++;
@@ -343,9 +348,6 @@ int tpAddLine(TP_STRUCT * const tp, EmcPose end, int canon_motion_type,
     (void)ini_maxjerk;
     if (!tp || tp->aborting) {
         return TP_ERR_FAIL;
-    }
-    if (tp->synchronized == TC_SYNC_POSITION) {
-        return refuse(tp, "spindle synchronized motion (G33, G76)");
     }
     memset(&m, 0, sizeof(m));
     if (scGeomLine(&m.geom, &tp->goalPos, &end) != 0) {
@@ -367,9 +369,6 @@ int tpAddCircle(TP_STRUCT * const tp, EmcPose end, PmCartesian center,
     if (!tp || tp->aborting) {
         return TP_ERR_FAIL;
     }
-    if (tp->synchronized == TC_SYNC_POSITION) {
-        return refuse(tp, "spindle synchronized motion (G33, G76)");
-    }
     memset(&m, 0, sizeof(m));
     if (scGeomArc(&m.geom, &tp->goalPos, &end, &center, &normal, turn) != 0) {
         return TP_ERR_ZERO_LENGTH;
@@ -378,38 +377,116 @@ int tpAddCircle(TP_STRUCT * const tp, EmcPose end, PmCartesian center,
             atspeed, -1, tag);
 }
 
+/*
+ * A rigid tap goes in along XYZ to end following the spindle, reverses
+ * the spindle there and comes out following it, reverses it again at the
+ * start and goes back to the start, which the spindle took it past. The
+ * queue goes on from the start.
+ */
 int tpAddRigidTap(TP_STRUCT * const tp, EmcPose end, double vel, double ini_maxvel,
         double acc, double ini_maxjerk, unsigned char enables, double scale,
         struct state_tag_t tag)
 {
-    (void)end;
-    (void)vel;
-    (void)ini_maxvel;
+    static sc_move_in m;
+    EmcPose bottom;
     (void)acc;
     (void)ini_maxjerk;
-    (void)enables;
-    (void)scale;
-    (void)tag;
-    return refuse(tp, "rigid tapping (G33.1)");
+    if (!tp || tp->aborting) {
+        return TP_ERR_FAIL;
+    }
+    bottom = tp->goalPos;
+    if (tp->synchronized != TC_SYNC_POSITION) {
+        rtapi_print_msg(RTAPI_MSG_ERR, "scurve: cannot add an unsynchronized rigid tap\n");
+        return TP_ERR_FAIL;
+    }
+    if (scale <= 0.0) {
+        scale = 1.0;
+    }
+    /* XYZ only, the rest stays */
+    bottom.tran = end.tran;
+    memset(&m, 0, sizeof(m));
+    if (scGeomLine(&m.geom, &tp->goalPos, &bottom) != 0) {
+        return TP_ERR_ZERO_LENGTH;
+    }
+    m.kind = SC_MOVE_TAP;
+    m.tap_scale = scale;
+    return queueMove(tp, &m, tp->goalPos, 0, vel, ini_maxvel, 0.0, enables, 1, -1, tag);
 }
 
+/*
+ * A joint interpolated move: the joints run together from start to end,
+ * over the joint space length between them, which vel, ini_maxvel, acc
+ * and ini_maxjerk are already the tightest joint limits along. The pose
+ * the planner reports is the chord between the world poses; motion takes
+ * the joints from tpGetJointPos. It stops before and after.
+ */
 int tpAddJointLine(TP_STRUCT * const tp, const double *start, const double *end,
         int num_joints, EmcPose world_end, int canon_motion_type,
         double vel, double ini_maxvel, double acc, double ini_maxjerk,
         unsigned char enables, struct state_tag_t tag)
 {
-    (void)start;
-    (void)end;
-    (void)num_joints;
-    (void)world_end;
-    (void)canon_motion_type;
-    (void)vel;
-    (void)ini_maxvel;
-    (void)acc;
-    (void)ini_maxjerk;
-    (void)enables;
-    (void)tag;
-    return refuse(tp, "joint interpolated motion");
+    static sc_move_in m;
+    double length = 0.0, chord, vls;
+    int i;
+    if (!tp || !start || !end || num_joints <= 0 || num_joints > EMCMOT_MAX_JOINTS) {
+        return TP_ERR_MISSING_INPUT;
+    }
+    if (tp->aborting) {
+        return TP_ERR_FAIL;
+    }
+    memset(&m, 0, sizeof(m));
+    m.kind = SC_MOVE_JOINT;
+    m.njoints = num_joints;
+    for (i = 0; i < num_joints; i++) {
+        m.jstart[i] = start[i];
+        m.jend[i] = end[i];
+        length += (end[i] - start[i]) * (end[i] - start[i]);
+    }
+    length = sqrt(length);
+    if (length < TP_POS_EPSILON) {
+        return TP_ERR_ZERO_LENGTH;
+    }
+    m.geom.type = SC_LINE;
+    scVecFromPose(&m.geom.p0, &tp->goalPos);
+    scVecFromPose(&m.geom.p1, &world_end);
+    m.geom.L = length;
+    for (i = 0; i < SC_NAX; i++) {
+        m.geom.g.v[i] = (m.geom.p1.v[i] - m.geom.p0.v[i]) / length;
+    }
+    m.jv = ini_maxvel > 0.0 ? ini_maxvel : vel;
+    m.ja = acc;
+    m.jj = ini_maxjerk;
+    if (m.ja <= 0.0 || m.jv <= 0.0) {
+        return TP_ERR_FAIL;
+    }
+    if (tp->cycleTime > 0.0 && (m.jj <= 0.0 || m.jj > m.ja / tp->cycleTime)) {
+        m.jj = m.ja / tp->cycleTime;
+    }
+    /* the max velocity slider caps the tool along the chord, as canon
+     * measures a straight move: X Y Z, else U V W, else not at all */
+    {
+        double const *a = m.geom.p0.v, *b = m.geom.p1.v;
+        chord = sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1])
+                + (b[2] - a[2]) * (b[2] - a[2]));
+        if (chord < TP_POS_EPSILON) {
+            chord = sqrt((b[6] - a[6]) * (b[6] - a[6]) + (b[7] - a[7]) * (b[7] - a[7])
+                    + (b[8] - a[8]) * (b[8] - a[8]));
+        }
+        vls = chord < TP_POS_EPSILON ? 0.0 : length / chord;
+    }
+    /* no spindle synchronization along joints */
+    {
+        int sync = tp->synchronized;
+        int r;
+        tp->synchronized = TC_SYNC_NONE;
+        r = queueMove(tp, &m, world_end, canon_motion_type, vel, m.jv, vls, enables, 0, -1, tag);
+        tp->synchronized = sync;
+        if (r != TP_ERR_OK) {
+            return r;
+        }
+    }
+    tp->joint_segments_queued = scJointMoves();
+    return TP_ERR_OK;
 }
 
 /* ------------------------------------------------------------ running */
@@ -451,6 +528,28 @@ static int isUnlocked(int joint)
     return _GetRotaryIsUnlocked(joint);
 }
 
+static double spindleRevs(int s)
+{
+    spindle_status_t const *st = &emcmotStatus->spindle_status[s];
+    return st->direction < 0 ? -st->spindleRevs : st->spindleRevs;
+}
+
+static int indexPending(int s)
+{
+    return emcmotStatus->spindle_status[s].spindle_index_enable;
+}
+
+static void requestIndex(int s)
+{
+    emcmotStatus->spindle_status[s].spindle_index_enable = 1;
+}
+
+static void scaleSpindle(int s, double f)
+{
+    emcmotStatus->spindle_status[s].speed *= f;
+}
+
+
 int tpRunCycle(TP_STRUCT * const tp, long period)
 {
     sc_cycle_in in;
@@ -474,8 +573,26 @@ int tpRunCycle(TP_STRUCT * const tp, long period)
     in.set_unlock = setUnlock;
     in.is_unlocked = isUnlocked;
     in.toggle_dio = toggleDio;
+    in.spindle_revs = spindleRevs;
+    in.index_pending = indexPending;
+    in.request_index = requestIndex;
+    in.scale_spindle = scaleSpindle;
 
     scCycle(&in, &out);
+
+    joints_n = out.njoints;
+    if (out.njoints > 0) {
+        memcpy(joints_now, out.joints, sizeof(joints_now));
+    }
+    if (out.joint_end_valid) {
+        memcpy(tp->joint_end, out.joint_end, sizeof(tp->joint_end));
+        tp->joint_end_valid = 1;
+    }
+    tp->joint_segments_queued = scJointMoves();
+    if (out.sync_overrun) {
+        emcmotStatus->syncOverrunSpindle = out.sync_overrun;
+        emcmotStatus->syncOverrunError = out.sync_overrun_by;
+    }
 
     if (out.abort_done) {
         tp->aborting = 0;
@@ -486,6 +603,13 @@ int tpRunCycle(TP_STRUCT * const tp, long period)
         tp->spindle.waiting_for_atspeed = MOTION_INVALID_ID;
     }
     tp->currentPos = out.pos;
+    if (out.joint_abort) {
+        /* stopped in a joint interpolated move: the machine is where its
+         * joints put it, which motion worked out last cycle */
+        tp->currentPos = emcmotStatus->carte_pos_cmd;
+        scReset(&tp->currentPos);
+        tp->queue_end_joints_valid = 0;
+    }
     tp->depth = out.depth;
     tp->activeDepth = out.active_depth;
     emcmotStatus->tcqlen = out.depth;
@@ -501,7 +625,7 @@ int tpRunCycle(TP_STRUCT * const tp, long period)
         emcmotStatus->current_jerk = out.j;
         emcmotStatus->current_dir = out.dir;
         emcmotStatus->distance_to_go = out.dist_to_go;
-        emcmotStatus->spindleSync = 0;
+        emcmotStatus->spindleSync = out.spindle_sync;
         emcPoseSub(&out.move_end, &tp->currentPos, &emcmotStatus->dtg);
     } else {
         clearStatus();
@@ -524,7 +648,6 @@ int tpRunCycle(TP_STRUCT * const tp, long period)
 int tpSetSpindleSync(TP_STRUCT * const tp, int spindle, double sync, int mode,
         double angular_offset_degrees)
 {
-    (void)angular_offset_degrees;
     if (!tp) {
         return TP_ERR_FAIL;
     }
@@ -532,8 +655,11 @@ int tpSetSpindleSync(TP_STRUCT * const tp, int spindle, double sync, int mode,
         tp->synchronized = mode ? TC_SYNC_VELOCITY : TC_SYNC_POSITION;
         tp->uu_per_rev = sync;
         tp->spindle.spindle_num = spindle;
+        /* revolutions past the index a position synchronized move starts at */
+        tp->spindle.pending_offset = fabs(angular_offset_degrees) / 360.0;
     } else {
         tp->synchronized = 0;
+        tp->spindle.pending_offset = 0.0;
     }
     return TP_ERR_OK;
 }
@@ -593,31 +719,51 @@ int tpGetGoalPos(TP_STRUCT const * const tp, EmcPose * const pos)
     return TP_ERR_OK;
 }
 
+/* the joints a joint interpolated move under way commands; their count,
+ * or 0 when no such move is under way */
 int tpGetJointPos(TP_STRUCT const * const tp, double * const joints)
 {
-    (void)tp;
-    (void)joints;
-    return 0;
+    int i;
+    if (!tp || !joints || joints_n <= 0) {
+        return 0;
+    }
+    for (i = 0; i < EMCMOT_MAX_JOINTS; i++) {
+        joints[i] = joints_now[i];
+    }
+    return joints_n;
 }
 
+/* the end joints of a joint interpolated move that finished, once */
 int tpTakeJointEnd(TP_STRUCT * const tp, double * const joints)
 {
-    (void)tp;
-    (void)joints;
-    return 0;
+    int i;
+    if (!tp || !joints || !tp->joint_end_valid) {
+        return 0;
+    }
+    for (i = 0; i < EMCMOT_MAX_JOINTS; i++) {
+        joints[i] = tp->joint_end[i];
+    }
+    tp->joint_end_valid = 0;
+    return 1;
 }
 
 int tpJointSegmentsQueued(TP_STRUCT const * const tp)
 {
-    (void)tp;
-    return 0;
+    return tp ? scJointMoves() : 0;
 }
 
+/* where the queue ends in joint space, when the last move is a joint
+ * interpolated one */
 int tpGetQueueEndJoints(TP_STRUCT const * const tp, double * const joints)
 {
-    (void)tp;
-    (void)joints;
-    return 0;
+    int i;
+    if (!tp || !joints || !tp->queue_end_joints_valid) {
+        return 0;
+    }
+    for (i = 0; i < EMCMOT_MAX_JOINTS; i++) {
+        joints[i] = tp->queue_end_joints[i];
+    }
+    return 1;
 }
 
 int tpIsDone(TP_STRUCT * const tp)

@@ -25,15 +25,11 @@ used by this module.
 
 ## Not supported yet
 
-Queued but refused with an error message:
+* running the program backwards (reverse run): refused, the motion
+  stays where it is
 
-* spindle position synchronized motion: G33, G33.1 (rigid tapping), G76
-* joint interpolated moves
-* running the program backwards (reverse run)
-
-Feed per revolution (G95, velocity sync), spindle at-speed waits, locking
-indexers and synchronized digital and analog outputs (M62-M67) are
-implemented but not tested yet.
+Spindle at-speed waits, locking indexers and synchronized digital and
+analog outputs (M62-M67) are implemented but not tested yet.
 
 ## How it works
 
@@ -58,6 +54,24 @@ implemented but not tested yet.
   executor follows the profile, and plans the rest of the run again from
   the current speed and acceleration when the override, the max velocity
   slider, a pause or new moves change what it may do.
+* Spindle synchronized moves. Feed per revolution (G95) caps the speed
+  at the spindle speed times the feed. Threading (G33, G76) waits for the
+  spindle to be at speed and for its index, then follows
+  `start + (revolutions - D offset) * pitch` along the path: a tracking
+  profile ramps to the speed that makes up the distance to that target
+  and on to the spindle's own speed, landing on the target, and is
+  planned again whenever the spindle leaves the course it was planned
+  for (by 0.05 % of a revolution, or with a change of acceleration).
+  The spindle speed and acceleration come from its position over the last
+  10 ms. Where the thread has to slow down for its end, the run's profile
+  takes over. A feed hold waits for the end of the synchronized moves.
+* Rigid tapping (G33.1) follows the spindle in, reverses it at the bottom,
+  follows it out with its acceleration, reverses it again at the start
+  and goes back to the start, all within the axis limits.
+* Joint interpolated moves (G53.4, G53.5, G53.7, G28.5, G30.5 on
+  non-trivial kinematics) run the joints along their joint space line at
+  the joint limits motion gives, stopping before and after; the pose
+  reported is the chord between the world poses.
 * `scurve.c`: the planner interface motion calls (`tp.h`).
 
 ## Tests
@@ -65,9 +79,13 @@ implemented but not tested yet.
     src/emc/scurve/test/run-tests.sh [-v]
 
 runs random tests of the profiles and a simulation of whole programs with
-override changes and pauses, checking the axis motion by differences of
-positions against the limits. On a running LinuxCNC:
+override changes and pauses, threads, rigid taps against a simulated
+spindle and joint interpolated moves, checking the axis motion by
+differences of positions against the limits. On a running LinuxCNC:
 
     tests/trajectory-bench/run.py -p tp0,tp1,sc
 
-compares the planners on the same programs (see its README).
+compares the planners on the same programs (see its README). The
+LinuxCNC tests tests/motion/spindle-sync-scurve,
+tests/motion/spindle-angle-offset, tests/ptp-robot and
+tests/twp-native-ptp pass with `TPMOD = scurvemod` added to their INI.

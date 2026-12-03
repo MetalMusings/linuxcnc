@@ -41,6 +41,18 @@
 
 #define SC_BIG 1e30
 #define SC_NONE 0xffffffffu
+/* spindle position samples kept for its speed, and the time they span */
+#define SC_RHIST 256
+#define SC_RSPAN 0.01
+/* position sync: the spindle may be followed this far off, in revolutions,
+ * before the tracking is planned again */
+#define SC_SYNC_TOL 5e-4
+/* or the spindle acceleration changes by this share of the path's */
+#define SC_SYNC_ATOL 0.02
+/* a spindle the axes cannot keep up with this long is reported */
+#define SC_OVERRUN_TIME 0.1
+/* a rigid tap may run on this many revolutions past either end */
+#define SC_TAP_OVER 10.0
 
 typedef struct {
     sc_move_in in;
@@ -86,6 +98,19 @@ static sc_axlim axl;
 static double max_scale = 1.0;
 static EmcPose goal;
 static unsigned hb_from = SC_NONE;
+static int njoint_moves;
+/* a joint interpolated move that finished: its end joints, for the status */
+static int jend_pending;
+static double jend_buf[EMCMOT_MAX_JOINTS];
+
+/* executor modes */
+enum {
+    EX_PATH = 0,            /* following the planned profile of the run */
+    EX_TRACK,               /* following the spindle in a position synchronized run */
+    EX_TAP                  /* a rigid tap */
+};
+
+enum { TAP_IN, TAP_REVERSING, TAP_OUT, TAP_FINAL_REVERSAL, TAP_PLACE, TAP_HALT };
 
 #define MV(i) (&moves[(i) % SC_MOVES])
 #define PC(i) (&pieces[(i) % SC_PIECES])
@@ -103,6 +128,25 @@ static struct {
     int end_bound;          /* that speed or the end of the queue bound it */
     int force;              /* the run changed under the profile */
     int waiting;            /* held at the start of a run */
+    int mode;
+    /* spindle position synchronization: the motion follows
+     * sync_s0 + (revs - sync_r0) * sync_upr along the path */
+    int synced;             /* the index has been seen */
+    int index_wait;         /* an index has been asked for */
+    int index_seen;         /* the count was reset since */
+    int spindle;
+    double sync_s0, sync_r0, sync_upr;
+    double revs, revs_prev; /* spindle position this cycle and the one before */
+    int have_revs;
+    double rdel[SC_RHIST];  /* spindle position changes of the past cycles */
+    int rd_n, rd_i;
+    double vrev;            /* spindle speed, revolutions per second */
+    double arev;            /* spindle acceleration, revolutions per second squared */
+    double trk_tgt0, trk_vt, trk_at; /* the target, its speed and acceleration when the
+                                      * tracking was planned */
+    double over_t;          /* time the spindle has been too fast */
+    int over_done;
+    int tap_state;
 } ex;
 
 static double mn(double a, double b)
@@ -176,6 +220,8 @@ void scReset(EmcPose const *pos)
 {
     m_head = m_tail = p_head = p_tail = r_head = r_tail = 0;
     hb_from = SC_NONE;
+    njoint_moves = 0;
+    jend_pending = 0;
     memset(&ex, 0, sizeof(ex));
     ex.run = SC_NONE;
     ex.piece = SC_NONE;
@@ -205,7 +251,12 @@ int scDepth(void)
 
 int scIsMoving(void)
 {
-    return ex.v > 0.0;
+    return ex.v != 0.0 || ex.index_wait;
+}
+
+int scJointMoves(void)
+{
+    return njoint_moves;
 }
 
 void scGoal(EmcPose *pos)
@@ -239,6 +290,14 @@ static unsigned newPiece(unsigned mi, sc_geom const *g, double u0, double L, dou
     p->V = pieceCap(a, &p->b, p->stretch);
     p->F = a->vel;
     p->vls = a->vlimit_scale;
+    if (a->kind == SC_MOVE_JOINT) {
+        /* the joint limits along the joint space length, from motion */
+        p->stretch = 1.0;
+        p->V = a->vel > 0.0 ? mn(a->jv, a->vel * max_scale) : a->jv;
+        if (!(a->vel > 0.0)) {
+            p->F = a->jv;
+        }
+    }
     if (b) {
         p->V = mn(p->V, pieceCap(b, &p->b, p->stretch));
         p->F = mn(p->F, b->vel);
@@ -251,6 +310,12 @@ static unsigned newPiece(unsigned mi, sc_geom const *g, double u0, double L, dou
 
 static void runLimitsOf(sc_piece const *p, double V, double *A, double *J)
 {
+    sc_move_in const *in = &MV(p->move)->in;
+    if (in->kind == SC_MOVE_JOINT) {
+        *A = in->ja;
+        *J = in->jj;
+        return;
+    }
     scTangentLimits(&axl, &p->b, V, A, J);
 }
 
@@ -606,7 +671,8 @@ int scAddMove(sc_move_in const *in)
         double ang = tangentAngle(&pm->in.geom, &m->in.geom);
         int lines = pm->in.geom.type == SC_LINE && m->in.geom.type == SC_LINE;
         int gated = pm->in.indexer_jnum != -1 || m->in.indexer_jnum != -1 || m->in.atspeed
-            || pm->in.sync != m->in.sync || pm->in.uu_per_rev != m->in.uu_per_rev;
+            || pm->in.sync != m->in.sync || pm->in.uu_per_rev != m->in.uu_per_rev
+            || pm->in.kind != SC_MOVE_PATH || m->in.kind != SC_MOVE_PATH;
         if (!gated && lines && ang < 1e-9
                 && (tc == TC_TERM_COND_PARABOLIC || tc == TC_TERM_COND_TANGENT
                     || tc == TC_TERM_COND_EXACT)) {
@@ -641,7 +707,11 @@ int scAddMove(sc_move_in const *in)
         }
     }
     m_tail++;
-    scPoseFromVec(&goal, &in->geom.p1);
+    if (in->kind == SC_MOVE_JOINT) {
+        njoint_moves++;
+    }
+    /* a rigid tap comes back to where it started */
+    scPoseFromVec(&goal, in->kind == SC_MOVE_TAP ? &in->geom.p0 : &in->geom.p1);
     return 0;
 }
 
@@ -649,11 +719,14 @@ int scAddMove(sc_move_in const *in)
 
 static double softCap(sc_run const *R, sc_cycle_in const *in)
 {
-    if (in->pausing || in->aborting) {
+    /* a pause waits for the end of a position synchronized move */
+    if ((in->pausing && R->sync != TC_SYNC_POSITION) || in->aborting) {
         return 0.0;
     }
     double f;
-    if (R->sync == TC_SYNC_VELOCITY) {
+    if (R->sync == TC_SYNC_POSITION) {
+        f = fabs(ex.vrev * R->upr);
+    } else if (R->sync == TC_SYNC_VELOCITY) {
         f = fabs(in->spindle_speed) * R->upr * in->feed_scale;
     } else {
         f = R->F * in->feed_scale;
@@ -787,11 +860,301 @@ static void haltHere(sc_run const *R)
     ex.force = 0;
 }
 
+/* ------------------------------------------------------------ spindle sync */
+
+/* read the spindle, while a position synchronized move waits for it or
+ * follows it */
+static void spindleRead(sc_cycle_in const *in)
+{
+    if (!(ex.synced || ex.index_wait) || !in->spindle_revs) {
+        return;
+    }
+    double r = in->spindle_revs(ex.spindle);
+    if (ex.have_revs) {
+        double d = r - ex.revs;
+        double last = ex.rd_n > 0 ? ex.rdel[(ex.rd_i + SC_RHIST - 1) % SC_RHIST] : d;
+        if (ex.rd_n > 0 && fabs(d - last) > 0.25) {
+            /* the count reset at the index; no spindle changes speed by a
+             * quarter of a revolution per cycle. That is the index the
+             * move waits for, a cycle before motion clears the request */
+            d = last;
+            if (ex.index_wait) {
+                ex.index_seen = 1;
+            }
+        }
+        ex.rdel[ex.rd_i] = d;
+        ex.rd_i = (ex.rd_i + 1) % SC_RHIST;
+        if (ex.rd_n < SC_RHIST) {
+            ex.rd_n++;
+        }
+        /* the mean speed over the span, and over the span before it for
+         * the acceleration; the mean is that of half a span ago */
+        int n = (int)(SC_RSPAN / in->dt + 0.5), k;
+        if (n < 1) {
+            n = 1;
+        }
+        if (n > SC_RHIST / 2) {
+            n = SC_RHIST / 2;
+        }
+        if (n > ex.rd_n) {
+            n = ex.rd_n;
+        }
+        double sum = 0.0, sum0 = 0.0;
+        for (k = 1; k <= n; k++) {
+            sum += ex.rdel[(ex.rd_i + SC_RHIST - k) % SC_RHIST];
+        }
+        double span = n * in->dt;
+        ex.vrev = sum / span;
+        ex.arev = 0.0;
+        if (ex.rd_n >= 2 * n) {
+            for (k = n + 1; k <= 2 * n; k++) {
+                sum0 += ex.rdel[(ex.rd_i + SC_RHIST - k) % SC_RHIST];
+            }
+            ex.arev = (sum - sum0) / (span * span);
+            ex.vrev += 0.5 * ex.arev * span;
+        }
+    }
+    ex.revs_prev = ex.have_revs ? ex.revs : r;
+    ex.revs = r;
+    ex.have_revs = 1;
+}
+
+/* where the spindle puts the motion along the path */
+static double syncTarget(void)
+{
+    return ex.sync_s0 + (ex.revs - ex.sync_r0) * ex.sync_upr;
+}
+
+static double syncTol(void)
+{
+    return SC_SYNC_TOL * fabs(ex.sync_upr) + 1e-12;
+}
+
+/* whether position synchronized run r may start: the spindle at speed and
+ * its index seen, unless the motion follows it already */
+static int syncReady(sc_run const *R, sc_move const *m, sc_cycle_in const *in)
+{
+    if (ex.synced && ex.spindle == m->in.spindle) {
+        if (m->in.uu_per_rev != ex.sync_upr) {
+            /* another pitch from here on, in step with the one before */
+            ex.sync_r0 += (R->S0 - ex.sync_s0) / ex.sync_upr;
+            ex.sync_s0 = R->S0;
+            ex.sync_upr = m->in.uu_per_rev;
+        }
+        return 1;
+    }
+    if (!in->spindles_at_speed) {
+        return 0;
+    }
+    if (!ex.index_wait) {
+        ex.spindle = m->in.spindle;
+        ex.synced = 0;
+        ex.have_revs = 0;
+        ex.rd_n = ex.rd_i = 0;
+        ex.vrev = ex.arev = 0.0;
+        ex.index_wait = 1;
+        ex.index_seen = 0;
+        if (in->request_index) {
+            in->request_index(ex.spindle);
+        }
+        spindleRead(in);
+        return 0;
+    }
+    if (!ex.index_seen && in->index_pending && in->index_pending(ex.spindle)) {
+        return 0;
+    }
+    /* the count is zero at the index: the move starts angle_offset past it */
+    ex.index_wait = 0;
+    ex.synced = 1;
+    ex.sync_s0 = R->S0;
+    ex.sync_r0 = m->in.angle_offset;
+    ex.sync_upr = m->in.uu_per_rev;
+    ex.over_t = 0.0;
+    ex.over_done = 0;
+    return 1;
+}
+
+static void profAdvance(double t)
+{
+    double ds;
+    ex.prof_t += t;
+    scProfEval(&ex.prof, ex.prof_t, &ds, &ex.v, &ex.a, &ex.j);
+    ex.s = ex.prof_s0 + ds;
+}
+
+/* plan to join the spindle target tgt moving at vt */
+static void trackPlan(sc_run const *R, double tgt, double vt, double at, double vmin)
+{
+    scPlanTrack(ex.v, ex.a, tgt - ex.s, vt, at, vmin, R->V, R->A, R->J, &ex.prof);
+    ex.prof_s0 = ex.s;
+    ex.prof_t = 0.0;
+    ex.trk_tgt0 = tgt;
+    ex.trk_vt = vt;
+    ex.trk_at = at;
+    ex.force = 0;
+}
+
+/* whether the spindle has left the course the tracking was planned for:
+ * off it by the tolerance, or changing its acceleration, which would take
+ * it off before long */
+static int trackOff(sc_run const *R, double tgt, double at)
+{
+    double tp = ex.prof_t;
+    return ex.force
+        || fabs(tgt - (ex.trk_tgt0 + tp * (ex.trk_vt + 0.5 * ex.trk_at * tp))) > syncTol()
+        || fabs(at - ex.trk_at) > SC_SYNC_ATOL * R->A;
+}
+
+/* whether the tracking would, two cycles on, leave the motion unable to
+ * slow down for what lies ahead: the end of the synchronized moves, or a
+ * lower speed allowed at a run ahead */
+static int trackMustLeave(double t)
+{
+    double ds, v2, a2;
+    scProfEval(&ex.prof, ex.prof_t + 2.0 * t, &ds, &v2, &a2, 0);
+    double s2 = ex.prof_s0 + ds;
+    unsigned r = ex.run;
+    while (r + 1 != r_tail && s2 > runEnd(RN(r))) {
+        r++;
+        if (RN(r)->sync != TC_SYNC_POSITION || RN(r)->stop_in) {
+            return 1;
+        }
+    }
+    sc_run const *R = RN(r);
+    double vlow = scReachDown(v2, a2, runEnd(R) - s2, R->A, R->J);
+    return vlow < 0.0 || vlow > hbNext(r) * (1.0 + 1e-9) + 1e-12;
+}
+
+static void overrunCheck(sc_run const *R, double vt, double t, sc_cycle_out *out)
+{
+    if (fabs(vt) > R->V * 1.01 + 1e-9) {
+        ex.over_t += t;
+        if (ex.over_t >= SC_OVERRUN_TIME && !ex.over_done) {
+            out->sync_overrun = ex.spindle + 1;
+            out->sync_overrun_by = fabs(vt) - R->V;
+            ex.over_done = 1;
+        }
+    } else {
+        ex.over_t = 0.0;
+    }
+}
+
+/* t of following the spindle along a position synchronized run; 0 when
+ * the motion has to slow down for what lies ahead, which the run's own
+ * profile does from here */
+static int trackCycle(sc_cycle_in const *in, double t, sc_cycle_out *out)
+{
+    sc_run const *R = RN(ex.run);
+    if (in->aborting) {
+        return 0;
+    }
+    double tgt = syncTarget(), vt = ex.vrev * ex.sync_upr;
+    if (trackOff(R, tgt, 0.0)) {
+        /* a synchronized feed is a steady spindle: its acceleration is
+         * left out, which keeps the motion from turning back */
+        trackPlan(R, tgt, vt, 0.0, 0.0);
+    }
+    if (trackMustLeave(t)) {
+        return 0;
+    }
+    profAdvance(t);
+    while (ex.s > runEnd(RN(ex.run)) && ex.run + 1 != r_tail) {
+        ex.run++;
+        RN(ex.run)->entered = 1;
+    }
+    overrunCheck(RN(ex.run), vt, t, out);
+    return 1;
+}
+
+static void enterNext(sc_cycle_in const *in);
+
+/* t of a rigid tap: in following the spindle, reversing it at the bottom,
+ * out following it to the start, reversing it again, and back to the
+ * start, where the spindle reversal took the motion past it */
+static int tapCycle(sc_cycle_in const *in, double t, sc_cycle_out *out)
+{
+    sc_run const *R = RN(ex.run);
+    sc_move const *m = MV(PC(R->p0)->move);
+    double L = m->in.geom.L, x = ex.s - R->S0;
+    double over = SC_TAP_OVER * fabs(ex.sync_upr);
+    (void)out;
+    if (in->aborting && ex.tap_state != TAP_HALT) {
+        ex.tap_state = TAP_HALT;
+        scPlanHalt(ex.v, ex.a, R->A, R->J, &ex.prof);
+        ex.prof_s0 = ex.s;
+        ex.prof_t = 0.0;
+    }
+    switch (ex.tap_state) {
+    case TAP_IN:
+        if (x >= L) {
+            if (in->scale_spindle) {
+                in->scale_spindle(ex.spindle, -m->in.tap_scale);
+            }
+            ex.tap_state = TAP_REVERSING;
+        }
+        break;
+    case TAP_REVERSING:
+        if (ex.revs < ex.revs_prev) {
+            ex.tap_state = TAP_OUT;
+        }
+        break;
+    case TAP_OUT:
+        if (x <= 0.0) {
+            if (in->scale_spindle) {
+                in->scale_spindle(ex.spindle, -1.0 / m->in.tap_scale);
+            }
+            ex.tap_state = TAP_FINAL_REVERSAL;
+        }
+        break;
+    case TAP_FINAL_REVERSAL:
+        if (ex.revs > ex.revs_prev) {
+            ex.tap_state = TAP_PLACE;
+            ex.force = 1;
+        }
+        break;
+    }
+    if (ex.tap_state != TAP_HALT) {
+        double tgt, vt, at;
+        if (ex.tap_state == TAP_PLACE) {
+            tgt = R->S0;
+            vt = at = 0.0;
+        } else {
+            tgt = syncTarget();
+            vt = ex.vrev * ex.sync_upr;
+            at = ex.arev * ex.sync_upr;
+            if (tgt > R->S0 + L + over) {
+                tgt = R->S0 + L + over;
+                vt = at = 0.0;
+            } else if (tgt < R->S0 - over) {
+                tgt = R->S0 - over;
+                vt = at = 0.0;
+            }
+        }
+        if (trackOff(R, tgt, at)) {
+            trackPlan(R, tgt, vt, at, -R->V);
+        }
+    }
+    profAdvance(t);
+    if (ex.prof_t >= ex.prof.T) {
+        if (ex.tap_state == TAP_HALT) {
+            ex.v = ex.a = ex.j = 0.0;
+        } else if (ex.tap_state == TAP_PLACE && fabs(ex.s - R->S0) < 1e-6) {
+            /* back at the start: the tap is done */
+            ex.s = runEnd(R);
+            ex.v = ex.a = ex.j = 0.0;
+            ex.mode = EX_PATH;
+            enterNext(in);
+        }
+    }
+    return 1;
+}
+
 /* start run r from the motion's state at its start */
 static int enterRun(unsigned r, sc_cycle_in const *in)
 {
     sc_run *R = RN(r);
-    if (!gatesOpen(r, in)) {
+    sc_move const *m = MV(PC(R->p0)->move);
+    if (!gatesOpen(r, in) || (R->sync == TC_SYNC_POSITION && !syncReady(R, m, in))) {
         ex.waiting = 1;
         return -1;
     }
@@ -801,8 +1164,49 @@ static int enterRun(unsigned r, sc_cycle_in const *in)
     /* the motion goes on from where it is: at the start of the run, or
      * past it when a halt overran the run before */
     ex.s = mx(ex.s, R->S0);
+    if (R->sync == TC_SYNC_NONE) {
+        ex.synced = 0;
+    }
+    if (m->in.kind == SC_MOVE_TAP) {
+        ex.mode = EX_TAP;
+        ex.tap_state = TAP_IN;
+        ex.force = 1;
+        return 0;
+    }
+    if (R->sync == TC_SYNC_POSITION && !in->aborting) {
+        ex.mode = EX_TRACK;
+        ex.force = 1;
+        return 0;
+    }
+    ex.mode = EX_PATH;
     if (replan(in) != 0) {
         haltHere(R);
+    }
+    return 0;
+}
+
+/* at rest at the end of run ex.run: on to the next, if it may start */
+static void enterNext(sc_cycle_in const *in)
+{
+    if (ex.run + 1 == r_tail || enterRun(ex.run + 1, in) != 0) {
+        ex.run = SC_NONE;
+        ex.v = ex.a = ex.j = 0.0;
+    }
+}
+
+/* t of a tracking or tap mode; 0 when the run's profile, planned here,
+ * takes over */
+static int modeStep(sc_cycle_in const *in, double t, sc_cycle_out *out)
+{
+    if (ex.mode == EX_TAP) {
+        return tapCycle(in, t, out);
+    }
+    if (trackCycle(in, t, out)) {
+        return 1;
+    }
+    ex.mode = EX_PATH;
+    if (replan(in) != 0) {
+        haltHere(RN(ex.run));
     }
     return 0;
 }
@@ -825,6 +1229,11 @@ static void dropDone(sc_cycle_in const *in)
         if (m->in.indexer_jnum != -1 && in->set_unlock && m_head + 1 == m_tail) {
             /* the last move: nothing to wait at, lock now */
             in->set_unlock(m->in.indexer_jnum, 0);
+        }
+        if (m->in.kind == SC_MOVE_JOINT) {
+            njoint_moves--;
+            jend_pending = 1;
+            memcpy(jend_buf, m->in.jend, sizeof(jend_buf));
         }
         m_head++;
     }
@@ -849,7 +1258,11 @@ static void locate(sc_cycle_in const *in)
     if (ex.piece == SC_NONE || (int)(ex.piece - p_head) < 0) {
         ex.piece = p_head;
     }
-    while (ex.piece + 1 != p_tail && ex.s >= pieceEnd(PC(ex.piece))
+    if (ex.mode == EX_TAP) {
+        /* past the bottom of the tap or above its start, still in it */
+        ex.piece = RN(ex.run)->p0;
+    }
+    while (ex.mode != EX_TAP && ex.piece + 1 != p_tail && ex.s >= pieceEnd(PC(ex.piece))
             && PC(ex.piece + 1)->L >= 0.0 && ex.s >= PC(ex.piece + 1)->S0) {
         if (ex.s == pieceEnd(PC(ex.piece)) && ex.v <= 0.0) {
             break;
@@ -869,13 +1282,43 @@ static void locate(sc_cycle_in const *in)
     }
 }
 
+/* the pose and tangent at s on piece p */
+static void poseAt(sc_piece const *p, double s, sc_vec *pos, sc_vec *d1)
+{
+    sc_move const *m = MV(p->move);
+    if (m->in.kind == SC_MOVE_TAP) {
+        /* past the bottom and above the start while it taps, at the start
+         * before and after */
+        double x = ex.mode == EX_TAP ? s - p->S0 : 0.0;
+        int i;
+        for (i = 0; i < SC_NAX; i++) {
+            pos->v[i] = m->in.geom.p0.v[i] + m->in.geom.g.v[i] * x;
+            if (d1) {
+                d1->v[i] = m->in.geom.g.v[i];
+            }
+        }
+        return;
+    }
+    scGeomEval(p->geom, p->u0 + (s - p->S0), pos, d1, 0);
+}
+
+/* the joints of joint interpolated move m at s on its piece p */
+static void jointsAt(sc_piece const *p, sc_move const *m, double s, double *j)
+{
+    double f = (p->u0 + (s - p->S0)) / m->in.geom.L;
+    int i;
+    f = mx(0.0, mn(1.0, f));
+    for (i = 0; i < EMCMOT_MAX_JOINTS; i++) {
+        j[i] = m->in.jstart[i] + f * (m->in.jend[i] - m->in.jstart[i]);
+    }
+}
+
 static void clearAll(void)
 {
     EmcPose here;
     if (ex.piece != SC_NONE && p_head != p_tail) {
-        sc_piece const *p = PC(ex.piece);
         sc_vec v;
-        scGeomEval(p->geom, p->u0 + (ex.s - p->S0), &v, 0, 0);
+        poseAt(PC(ex.piece), ex.s, &v, 0);
         scPoseFromVec(&here, &v);
     } else {
         here = goal;
@@ -891,13 +1334,35 @@ void scCycle(sc_cycle_in const *in, sc_cycle_out *out)
     int k;
     memset(out, 0, sizeof(*out));
 
-    if (in->aborting && ex.v <= 0.0 && fabs(ex.a) <= 1e-9) {
+    if (in->aborting && ex.v == 0.0 && fabs(ex.a) <= 1e-9) {
+        double jstop[EMCMOT_MAX_JOINTS];
+        int joint = 0;
+        if (ex.piece != SC_NONE && p_head != p_tail) {
+            sc_piece const *p = PC(ex.piece);
+            sc_move const *m = MV(p->move);
+            if (m->in.kind == SC_MOVE_JOINT) {
+                jointsAt(p, m, ex.s, jstop);
+                joint = 1;
+            }
+        }
         clearAll();
         out->abort_done = 1;
+        if (joint) {
+            /* the machine is where the joints put it, not on the chord */
+            out->joint_abort = 1;
+            out->joint_end_valid = 1;
+            memcpy(out->joint_end, jstop, sizeof(jstop));
+        }
     }
     hbWork(SC_HB_BUDGET);
+    spindleRead(in);
 
-    if (ex.run != SC_NONE) {
+    int consumed = 0;
+    if (ex.run != SC_NONE && ex.mode != EX_PATH) {
+        consumed = modeStep(in, t, out);
+    }
+
+    if (!consumed && ex.run != SC_NONE) {
         double cap = softCap(RN(ex.run), in);
         int again = ex.force
             || (ex.prof.halt && cap > 0.0)
@@ -909,7 +1374,14 @@ void scCycle(sc_cycle_in const *in, sc_cycle_out *out)
         }
     }
 
-    for (k = 0; k < 10000 && t > 0.0; k++) {
+    for (k = 0; k < 10000 && t > 0.0 && !consumed; k++) {
+        if (ex.mode != EX_PATH && ex.run != SC_NONE) {
+            /* a run entered within the cycle follows the spindle */
+            if (modeStep(in, t, out)) {
+                break;
+            }
+            continue;
+        }
         if (ex.run == SC_NONE) {
             /* at rest: start the next run that begins here */
             unsigned r;
@@ -976,7 +1448,7 @@ void scCycle(sc_cycle_in const *in, sc_cycle_out *out)
     }
 
     locate(in);
-    if (ex.run == SC_NONE && ex.v <= 0.0 && !ex.waiting) {
+    if (ex.run == SC_NONE && ex.v == 0.0 && !ex.waiting) {
         unsigned r;
         for (r = r_head; r != r_tail && runEnd(RN(r)) <= ex.s + 1e-12; r++) {
         }
@@ -987,17 +1459,27 @@ void scCycle(sc_cycle_in const *in, sc_cycle_out *out)
     dropDone(in);
 
     /* status */
-    out->v = ex.v;
-    out->a = ex.a;
-    out->j = ex.j;
+    out->v = fabs(ex.v);
+    out->a = ex.v < 0.0 ? -ex.a : ex.a;
+    out->j = ex.v < 0.0 ? -ex.j : ex.j;
     out->depth = scDepth();
-    out->done = out->depth == 0 && ex.v <= 0.0;
+    out->done = out->depth == 0 && ex.v == 0.0;
+    out->spindle_sync = ex.synced;
+    if (jend_pending && !out->joint_end_valid) {
+        out->joint_end_valid = 1;
+        memcpy(out->joint_end, jend_buf, sizeof(jend_buf));
+    }
+    jend_pending = 0;
     if (ex.piece != SC_NONE && p_head != p_tail) {
         sc_piece const *p = PC(ex.piece);
         sc_move const *m = MV(p->move);
         sc_vec pos, d1;
-        scGeomEval(p->geom, p->u0 + (ex.s - p->S0), &pos, &d1, 0);
+        poseAt(p, ex.s, &pos, &d1);
         scPoseFromVec(&out->pos, &pos);
+        if (m->in.kind == SC_MOVE_JOINT) {
+            out->njoints = m->in.njoints;
+            jointsAt(p, m, ex.s, out->joints);
+        }
         double n = sqrt(d1.v[0] * d1.v[0] + d1.v[1] * d1.v[1] + d1.v[2] * d1.v[2]);
         if (n > 1e-12) {
             out->dir.x = d1.v[0] / n;
@@ -1011,7 +1493,8 @@ void scCycle(sc_cycle_in const *in, sc_cycle_out *out)
         out->enables = m->in.enables;
         out->reqvel = m->in.vel;
         out->dist_to_go = mx(0.0, pieceEnd(PC(m->own)) - ex.s);
-        scPoseFromVec(&out->move_end, &m->in.geom.p1);
+        scPoseFromVec(&out->move_end,
+                m->in.kind == SC_MOVE_TAP ? &m->in.geom.p0 : &m->in.geom.p1);
         out->active_depth = p->geom == &m->blend ? 2 : 1;
     } else {
         out->pos = goal;

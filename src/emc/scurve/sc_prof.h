@@ -27,7 +27,9 @@ typedef struct {
     double v0, a0;      /* state at the start */
     double T;           /* total duration */
     double D;           /* distance covered */
-    double v1;          /* speed at the end, with zero acceleration */
+    double v1;          /* speed at the end */
+    double a1;          /* acceleration it goes on with past its end, 0 but
+                         * for tracking an accelerating target */
     int halt;           /* ends at rest short of D and stays there */
 } sc_prof;
 
@@ -63,5 +65,19 @@ int scPlanRun(double v0, double a0, double v1, double D, double vtop, double A, 
 
 /* bring (v0, a0) to rest as fast as the limits allow and stay there */
 void scPlanHalt(double v0, double a0, double A, double J, sc_prof *p);
+
+/*
+ * Plan to join a target that is e ahead (behind when e < 0) and moves at
+ * the speed vt with the constant acceleration at: seen from the target, a
+ * ramp from (v0, a0) to a peak speed, held there when the peak is at vmin
+ * or vmax, and a ramp to the target's speed, after which the motion runs
+ * on with the target (scProfEval goes on with a1 = at past the end). The
+ * peak is the one whose ramps make up e, so the motion ends on the target.
+ * Speeds of either sign; a target faster than vmax or slower than vmin is
+ * followed at that bound. The acceleration stays within A, the target's
+ * own included.
+ */
+void scPlanTrack(double v0, double a0, double e, double vt, double at, double vmin,
+        double vmax, double A, double J, sc_prof *p);
 
 #endif
