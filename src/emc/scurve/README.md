@@ -47,8 +47,11 @@ used by this module.
 
 On a kinematics that is not the identity, canon lowers each move's
 velocity and acceleration to what the joints can follow; the jerk comes
-down in the same ratio. The curvature of a corner blend is still kept to
-the axis limits only, not to the joints'.
+down in the same ratio. A corner blend between lines keeps its curvature
+and its acceleration along the path to the same share of the axis limits
+as the lower of its two lines. Canon's acceleration for an arc is taken
+on the chord, so an arc does not tell its share: a blend next to one
+keeps to the line's share, and one between two arcs to the axis limits.
 
 `G64` without P sets no tolerance: a blend then takes up to half of each
 move, which cuts a corner less than the standard planner does. A change

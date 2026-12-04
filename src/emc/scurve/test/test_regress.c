@@ -1437,6 +1437,64 @@ static void testSliderZero(void)
             x_early, x_held, x_held2, l.rv, l.ra, l.rj, done ? "" : ", did not finish");
 }
 
+/* a corner blend keeps to canon's acceleration cap for the joints too,
+ * not to the axis limits only: with the cap at a quarter of the axes, each
+ * axis stays under a quarter through the corner */
+static void testBlendJointCap(void)
+{
+    int capped;
+    double peak[2] = {0.0, 0.0};
+    for (capped = 0; capped < 2; capped++) {
+        EmcPose a, b, c2;
+        sc_move_in m;
+        sc_cycle_in in;
+        sc_cycle_out out;
+        double h[3][2] = {{0}};
+        long c;
+        int n = 0, k;
+        memset(&a, 0, sizeof(a));
+        b = a;
+        b.tran.x = 30;
+        c2 = b;
+        c2.tran.y = 30;
+        setup(200, 2000, 50000, &a);
+        memset(&m, 0, sizeof(m));
+        m.indexer_jnum = -1;
+        m.term_cond = TC_TERM_COND_PARABOLIC;
+        m.tolerance = 0.5;
+        m.ini_maxvel = 200;
+        m.canon_type = 2;
+        m.vel = 200;
+        m.acc = capped ? 500 : 2000;
+        scGeomLine(&m.geom, &a, &b);
+        m.id = 1;
+        CHECK(scAddMove(&m) == 0, "add first");
+        scGeomLine(&m.geom, &b, &c2);
+        m.id = 2;
+        CHECK(scAddMove(&m) == 0, "add second");
+        cycleIn(&in);
+        for (c = 0; c < 100000; c++) {
+            scCycle(&in, &out);
+            h[2][0] = h[1][0]; h[2][1] = h[1][1];
+            h[1][0] = h[0][0]; h[1][1] = h[0][1];
+            h[0][0] = out.pos.tran.x;
+            h[0][1] = out.pos.tran.y;
+            if (++n >= 3) {
+                for (k = 0; k < 2; k++) {
+                    double acc = fabs(h[0][k] - 2 * h[1][k] + h[2][k]) / (DT * DT);
+                    peak[capped] = fmax(peak[capped], acc);
+                }
+            }
+            if (out.done && c > 10) {
+                break;
+            }
+        }
+        CHECK(out.done, "%s: did not finish", capped ? "capped" : "uncapped");
+    }
+    CHECK(peak[1] <= 500 * (1 + 1e-3), "capped: an axis reaches %.1f mm/s2, over the cap 500", peak[1]);
+    CHECK(peak[0] > 600, "uncapped: an axis reaches only %.1f mm/s2, the axes allow 2000", peak[0]);
+}
+
 int main(int argc, char **argv)
 {
     int verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
@@ -1459,6 +1517,7 @@ int main(int argc, char **argv)
     testSingleBlock();
     testRapidFeedCorner();
     testSliderZero();
+    testBlendJointCap();
     testTapSpeedBound();
     testSyncAfterDwell();
     if (verbose || failures) {

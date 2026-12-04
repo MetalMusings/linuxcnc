@@ -85,6 +85,7 @@ typedef struct {
     double vls;             /* max velocity slider share, 0 for none */
     double stretch;         /* feed speed per parameter speed, at most */
     double acap;            /* acceleration cap from canon, 0 for none */
+    double kr;              /* share of the axis limits the joints leave, 1 for all */
     sc_bounds b;
     unsigned run;
 } sc_piece;
@@ -306,9 +307,41 @@ void scGoal(EmcPose *pos)
 
 /* ------------------------------------------------------------ adding */
 
-static double pieceCap(sc_move_in const *in, sc_bounds const *b, double stretch)
+/* the axis limits times k */
+static void axlScaled(double k, sc_axlim *ax)
 {
-    double V = mn(scSpeedCap(&axl, b),
+    int i;
+    *ax = axl;
+    for (i = 0; i < SC_NAX; i++) {
+        ax->acc[i] *= k;
+        ax->jerk[i] *= k;
+    }
+}
+
+/* the share of the axis limits the joints leave a line: below 1 where
+ * canon lowered its acceleration for a kinematics that is not the
+ * identity.  Only a line tells: canon's acceleration for an arc is not the
+ * one along it the axes give. */
+static double kinsShare(sc_move_in const *in)
+{
+    sc_bounds mb;
+    double A, J;
+    if (in->kind == SC_MOVE_JOINT || in->geom.type != SC_LINE || !(in->acc > 0.0)) {
+        return 1.0;
+    }
+    scGeomBounds(&in->geom, 0.0, in->geom.L, &mb);
+    scTangentLimits(&axl, &mb, 0.0, &A, &J);
+    if (!(A > 0.0) || A >= SC_BIG) {
+        return 1.0;
+    }
+    return in->acc < A * (1.0 - 1e-9) ? in->acc / A : 1.0;
+}
+
+static double pieceCap(sc_move_in const *in, sc_bounds const *b, double stretch, double kr)
+{
+    sc_axlim ax;
+    axlScaled(kr, &ax);
+    double V = mn(scSpeedCap(&ax, b),
             in->ini_maxvel > 0.0 ? in->ini_maxvel / stretch : SC_BIG);
     if (in->sync == TC_SYNC_NONE && in->vel > 0.0) {
         V = mn(V, in->vel * max_scale / stretch);
@@ -327,7 +360,10 @@ static unsigned newPiece(unsigned mi, sc_geom const *g, double u0, double L, dou
     p->S0 = S0;
     scGeomBounds(g, u0, u0 + L, &p->b);
     p->stretch = scGeomStretch(g, u0, u0 + L);
-    p->V = pieceCap(a, &p->b, p->stretch);
+    /* a corner blend keeps its curvature to what the joints of both
+     * moves leave, as their straight parts keep to canon's cap */
+    p->kr = mn(kinsShare(a), b ? kinsShare(b) : 1.0);
+    p->V = pieceCap(a, &p->b, p->stretch, p->kr);
     p->F = a->vel;
     p->vls = a->vlimit_scale;
     p->acap = a->acc > 0.0 ? a->acc / p->stretch : 0.0;
@@ -340,7 +376,7 @@ static unsigned newPiece(unsigned mi, sc_geom const *g, double u0, double L, dou
         }
     }
     if (b) {
-        p->V = mn(p->V, pieceCap(b, &p->b, p->stretch));
+        p->V = mn(p->V, pieceCap(b, &p->b, p->stretch, p->kr));
         p->F = mn(p->F, b->vel);
         if (b->acc > 0.0 && (p->acap <= 0.0 || b->acc / p->stretch < p->acap)) {
             p->acap = b->acc / p->stretch;
@@ -360,7 +396,9 @@ static void runLimitsOf(sc_piece const *p, double V, double *A, double *J)
         *J = in->jj;
         return;
     }
-    scTangentLimits(&axl, &p->b, V, A, J);
+    sc_axlim ax;
+    axlScaled(p->kr, &ax);
+    scTangentLimits(&ax, &p->b, V, A, J);
     if (p->acap > 0.0 && *A > p->acap) {
         /* canon's cap for the joints of the kinematics: the jerk comes
          * down with it, which keeps the profile's shape */
