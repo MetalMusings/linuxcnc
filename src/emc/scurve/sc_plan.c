@@ -110,6 +110,7 @@ typedef struct {
     double acap;            /* acceleration cap from canon, 0 for none */
     double kr;              /* share of the axis limits the joints leave, 1 for all */
     double jA, jJ;          /* tangential limits the joints leave at V, SC_BIG for none */
+    int jbent;              /* the joints' rates change along it */
     sc_bounds b;
     unsigned run;
 } sc_piece;
@@ -398,8 +399,16 @@ static double kinsShare(sc_move_in const *in)
  * (skew, gantry, corexy) D is exact and H and T vanish. Between the
  * points the bounds grow by how much they change from one to the next. */
 
-#define SC_KINS_EPS 0.02        /* the difference step, units of the path */
+/* the difference step, in units of the path (see Unit-dependent constants
+ * in the README) */
+#define SC_KINS_EPS 0.02
 #define SC_KINS_PTS 17          /* points on a piece where the kinematics bends, at most */
+/* a move where the kinematics bends is split in this many pieces when
+ * their caps differ by more than SC_SPLIT_GAIN, and there is room */
+#define SC_SPLIT_PARTS 8
+#define SC_SPLIT_GAIN 1.2
+/* nor a move shorter than this (units of the path), which is soon over */
+#define SC_SPLIT_MIN (50.0 * SC_KINS_EPS)
 #define SC_DBL_EPS 2.220446049250313e-16
 
 static sc_kins kin;
@@ -839,6 +848,7 @@ static void jointLimits(sc_piece *p, sc_move_in const *in, double kr)
     double G[SC_NJ], G1[SC_NJ], G2[SC_NJ], acc[SC_NJ], jerk[SC_NJ], V;
     int i, curved = 0;
     p->jA = p->jJ = SC_BIG;
+    p->jbent = 0;
     if (kin.n <= 0 || in->kind == SC_MOVE_JOINT || p->L <= 0.0) {
         return;
     }
@@ -853,6 +863,7 @@ static void jointLimits(sc_piece *p, sc_move_in const *in, double kr)
             curved = 1;
         }
     }
+    p->jbent = curved;
     V = scSpeedCapN(kin.n, kin.vel, acc, jerk, G, G1, G2, axl.curve_scale);
     p->V = mn(p->V, V);
     scTangentLimitsN(kin.n, acc, jerk, G, G1, G2, curved || p->b.curved, p->V, &p->jA, &p->jJ);
@@ -1120,6 +1131,115 @@ static double blendLength(sc_move const *pm, sc_move const *m, double hmax)
 }
 
 
+/*
+ * The pieces move m's own length L0 from S is laid in: one, or where the
+ * kinematics bends along it SC_SPLIT_PARTS, when their caps differ enough
+ * that a long move would otherwise run at the pace of its slowest point
+ * all along. Only with room left in the queue for the moves still to come
+ * at their most pieces each.
+ */
+static int splitParts(unsigned mi, sc_move const *m, double L0, double S)
+{
+    unsigned pt = p_tail;
+    int k, n = SC_SPLIT_PARTS;
+    double vmin = SC_BIG, vmax = 0.0;
+    unsigned room = SC_PIECES - 8
+        - (SC_MOVES - (m_tail - m_hist)) * (SC_BLEND_PARTS + SC_SMOOTH_PARTS + 1);
+    if (kin.n <= 0 || m->in.kind == SC_MOVE_JOINT || !(L0 > SC_SPLIT_MIN)
+            || p_tail - p_hist + n > room) {
+        return 1;
+    }
+    /* the whole first: bent at all? (it comes from the cache after) */
+    newPiece(mi, &m->in.geom, m->h_in, L0, S, &m->in, 0);
+    p_tail = pt;
+    if (!PC(pt)->jbent) {
+        return 1;
+    }
+    for (k = 0; k < n; k++) {
+        newPiece(mi, &m->in.geom, m->h_in + k * L0 / n, L0 / n, S + k * L0 / n, &m->in, 0);
+        vmin = mn(vmin, PC(pt + k)->V);
+        vmax = mx(vmax, PC(pt + k)->V);
+    }
+    p_tail = pt;
+    return vmax > SC_SPLIT_GAIN * vmin ? n : 1;
+}
+
+/* the time of the speed change from v0 to vt at rest acceleration, and its
+ * distance in *d */
+static double rampTime(double v0, double vt, double A, double J, double *d)
+{
+    sc_prof p;
+    memset(&p, 0, sizeof p);
+    *d = scRamp(v0, 0.0, vt, A, J, &p);
+    return p.T;
+}
+
+/*
+ * Whether a corner blend of legs h is quicker than stopping at the corner.
+ * With jerk limited, the speed a blend allows falls with the cube root of
+ * how fast its curvature changes, and a short blend round a sharp corner
+ * is crawled through: at 0.05 mm round a right angle, 50000 mm/s^3 leaves
+ * some 6 mm/s, and the crawl costs more than the stop it saves. Both are
+ * reckoned from the speed the moves allow next to the corner (no more than
+ * they reach from rest over half their length) over the same stretch of
+ * path: down to the blend's speed, through it, and up again, against down
+ * to rest and up again.
+ */
+static int blendPays(sc_move const *pm, sc_move const *m, double h)
+{
+    sc_geom q;
+    sc_bounds b;
+    sc_axlim ax;
+    sc_piece const *op = PC(pm->own);
+    double kr = mn(kinsShare(&pm->in), kinsShare(&m->in));
+    double vb = SC_BIG, tb = 0.0, A, J, A2, J2, V, d0, db;
+    /* at the feed asked for; the caps leave room for the override */
+    double F = mn(pm->in.vel > 0.0 ? pm->in.vel : SC_BIG, m->in.vel > 0.0 ? m->in.vel : SC_BIG);
+    int k;
+
+    blendGeom(pm, m, h, &q);
+    for (k = 0; k < SC_BLEND_PARTS; k++) {
+        double L = q.L / SC_BLEND_PARTS;
+        double st, v;
+        scGeomBounds(&q, k * L, (k + 1) * L, &b);
+        st = scGeomStretch(&q, k * L, (k + 1) * L);
+        v = mn(pieceCap(&pm->in, &b, st, kr), pieceCap(&m->in, &b, st, kr));
+        v = mn(v, F);
+        if (!(v > 0.0)) {
+            return 0;
+        }
+        vb = mn(vb, v);
+        tb += L / v;
+    }
+    /* the moves next to the corner */
+    axlScaled(kr, &ax);
+    scGeomBounds(&m->in.geom, 0.0, m->in.geom.L, &b);
+    V = mn(op->V, pieceCap(&m->in, &b, scGeomStretch(&m->in.geom, 0.0, m->in.geom.L), kr));
+    V = mn(V, F);
+    runLimitsOf(op, V, &A, &J);
+    scTangentLimits(&ax, &b, V, &A2, &J2);
+    A = mn(A, A2);
+    J = mn(J, J2);
+    if (!(A > 0.0) || !(J > 0.0)) {
+        return 1;
+    }
+    V = mn(V, scReachUp(0.0, 0.5 * mn(op->L, m->in.geom.L), A, J));
+    if (vb >= V) {
+        return 1;
+    }
+    double ts = 2.0 * rampTime(V, 0.0, A, J, &d0);
+    double tbl = 2.0 * rampTime(V, vb, A, J, &db) + tb;
+    /* the same stretch for both: the shorter one cruises the rest at V */
+    d0 *= 2.0;
+    db = 2.0 * db + 2.0 * h;
+    if (d0 > db) {
+        tbl += (d0 - db) / V;
+    } else {
+        ts += (db - d0) / V;
+    }
+    return tbl < ts;
+}
+
 static void save(sc_move const *pm)
 {
     sv.p_tail = p_tail;
@@ -1265,8 +1385,14 @@ static int layOut(unsigned mi, sc_move *pm, int junction, double h, double hb,
         }
         placePiece(m->own, 0, 1);
     } else {
-        m->own = newPiece(mi, &m->in.geom, m->h_in, m->in.geom.L - m->h_in, S, &m->in, 0);
-        placePiece(m->own, junction == J_STOP, may_join || junction == J_BLEND);
+        double L0 = m->in.geom.L - m->h_in;
+        int n = splitParts(mi, m, L0, S), k;
+        for (k = 0; k < n; k++) {
+            m->own = newPiece(mi, &m->in.geom, m->h_in + k * L0 / n, L0 / n, S, &m->in, 0);
+            S += L0 / n;
+            placePiece(m->own, k == 0 && junction == J_STOP,
+                    k > 0 || may_join || junction == J_BLEND);
+        }
     }
 
     /* the speeds allowed at the new run starts, and at the old last one */
@@ -1672,7 +1798,7 @@ int scAddMove(sc_move_in const *in)
             }
             hmax = mn(hmax, pieceEnd(op) - ex.s - stop - 1e-6);
             h = blendLength(pm, m, hmax);
-            if (h > 1e-6) {
+            if (h > 1e-6 && blendPays(pm, m, h)) {
                 junction = J_BLEND;
             }
         }

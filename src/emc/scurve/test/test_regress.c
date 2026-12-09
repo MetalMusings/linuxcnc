@@ -218,8 +218,10 @@ static void testReverseOverride(void)
         int c, phase = 0, trev = 0;
         memset(&p, 0, sizeof(p));
         setup(200, 2000, 50000, &p);
-        line(&p, 60, 0, 0, 1, 100, 0.5);
-        line(&p, 60, 60, 0, 2, 100, 0.5);
+        /* 1 mm: round a right angle at 100 mm/s a blend within 0.5 mm
+         * is slower than stopping, and the corner would be a stop */
+        line(&p, 60, 0, 0, 1, 100, 1.0);
+        line(&p, 60, 60, 0, 2, 100, 1.0);
         cycleIn(&in);
         memset(&out, 0, sizeof(out));
         limInit(&l, 200, 2000, 50000);
@@ -1503,16 +1505,17 @@ static void testBlendJointCap(void)
  * own limits, tighter than the axes', on lines, corner blends and a chain
  * of chords: a skewed one (linear) and a polar one about (0, -60) */
 static int kinsType;
+static double kinsUnit = 1.0;   /* lengths in units of this many mm */
 static int verbose;
 static int kinsInv(sc_vec const *p, double *q)
 {
-    double x = p->v[0], y = p->v[1];
+    double x = p->v[0], y = p->v[1], R = 60.0 / kinsUnit;
     if (kinsType == 0) {
         q[0] = x + 0.5 * y;
         q[1] = y;
     } else {
-        q[0] = hypot(x, y + 60.0);
-        q[1] = 60.0 * atan2(x, y + 60.0);
+        q[0] = hypot(x, y + R);
+        q[1] = R * atan2(x, y + R);
     }
     q[2] = p->v[2];
     return 0;
@@ -1591,6 +1594,81 @@ static void testKinsJoints(void)
             printf("kins %d: %.3f s bounded, %.3f s not (joints at %.2f of their limits)\n", type,
                     t[1] * DT, t[0] * DT, over[0]);
         }
+    }
+}
+
+/* 24: a long line past the pole of a polar kinematics, where one joint
+ * turns six times faster in the middle than the line runs, and hardly at
+ * all at its ends: it runs fast where the joints let it, not at the pace
+ * of its middle all along, and the joints keep to their limits */
+static long kinsSplit(double unit, double *vmaxp, double *vmidp)
+{
+    const double F = 180.0 / unit;
+    EmcPose p, q;
+    sc_cycle_in in;
+    sc_cycle_out out;
+    sc_kins k;
+    lim l;
+    sc_vec v;
+    double vmid = 0.0, vmax = 0.0;
+    long c;
+    int i;
+    memset(&p, 0, sizeof(p));
+    p.tran.x = -55 / unit;
+    p.tran.y = -50 / unit;
+    setup(200 / unit, 1500 / unit, 50000 / unit, &p);
+    kinsType = 1;
+    kinsUnit = unit;
+    memset(&k, 0, sizeof(k));
+    k.n = 3;
+    k.inverse = kinsInv;
+    for (i = 0; i < 3; i++) {
+        k.vel[i] = 120 / unit;
+        k.acc[i] = 900 / unit;
+        k.jerk[i] = 25000 / unit;
+    }
+    scSetKins(&k);
+    line(&p, 55 / unit, -50 / unit, 0, 1, F, 0.05 / unit);
+    limInit(&l, 120 / unit, 900 / unit, 25000 / unit);
+    cycleIn(&in);
+    memset(&out, 0, sizeof(out));
+    for (c = 0; c < 400000; c++) {
+        scCycle(&in, &out);
+        scVecFromPose(&v, &out.pos);
+        kinsInv(&v, &q.tran.x);
+        limStep(&l, &q);
+        if (fabs(out.pos.tran.x) < 0.5 / unit) {
+            vmid = fmax(vmid, out.v);
+        }
+        vmax = fmax(vmax, out.v);
+        if (out.done && c > 10) {
+            break;
+        }
+    }
+    scSetKins(0);
+    kinsUnit = 1.0;
+    CHECK(out.done, "split %g: did not finish", unit);
+    CHECK(limOk(&l), "split %g: joints v %.4f a %.4f j %.4f of their limits", unit, l.rv, l.ra,
+            l.rj);
+    *vmaxp = vmax * unit;
+    *vmidp = vmid * unit;
+    return c;
+}
+
+/* and the same in inches, where the lengths the planner works to on the
+ * kinematics are 25.4 times longer (see Unit-dependent constants in the
+ * README): it keeps to the limits there too */
+static void testKinsSplit(void)
+{
+    double vmax, vmid, vmax_in, vmid_in;
+    long c = kinsSplit(1.0, &vmax, &vmid);
+    long c_in = kinsSplit(25.4, &vmax_in, &vmid_in);
+    CHECK(vmax > 3.0 * vmid, "split: %.2f at the ends, %.2f in the middle", vmax, vmid);
+    CHECK(vmax_in > 3.0 * vmid_in, "split in inches: %.2f at the ends, %.2f in the middle",
+            vmax_in, vmid_in);
+    if (verbose) {
+        printf("split: %.3f s (%.3f s in inches), %.1f mm/s at the ends, %.1f in the middle\n",
+                c * DT, c_in * DT, vmax, vmid);
     }
 }
 
@@ -1678,6 +1756,7 @@ int main(int argc, char **argv)
     testBlendJointCap();
     testChordChain();
     testKinsJoints();
+    testKinsSplit();
     testTapSpeedBound();
     testSyncAfterDwell();
     if (verbose || failures) {

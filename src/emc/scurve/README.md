@@ -29,6 +29,12 @@ distance of the programmed path. `G64` without P has no tolerance and may
 round a corner over up to half of each move; `G61` stops exactly at each
 corner.
 
+A sharp corner within a small tolerance is stopped at even under G64:
+with jerk limited, the speed a blend allows falls with the cube root of
+how fast its curvature changes, and round a right angle within 0.05 mm
+at 50000 mm/s³ that is some 6 mm/s, which takes longer than the stop.
+Each corner takes whichever is quicker.
+
 CAM output that writes curves as many short lines (adaptive clearing,
 contours in chords) is smoothed: where lines in a row turn by less than
 about 30 degrees, each runs a curve from corner to corner through the
@@ -112,8 +118,12 @@ the same inverse for one that keeps no state between calls; one that
 does not export it is not bounded by the planner, and canon caps each
 move for it as before.
 
-A piece takes the worst point of its own length, so a long move whose
-joints are slow only at one end runs at that pace all along it.
+A piece takes the worst point of its own length. Where the kinematics
+bends, a move longer than 1 unit is laid in 8 pieces when their caps
+differ by more than a fifth, so a long move whose joints are slow only
+in one stretch runs faster elsewhere (a line past the pole of a polar
+kinematics in test 24: 2.8 s, against 7.1 s at the pace of its middle).
+That is when there is room in the queue for the moves still to come.
 Queueing a move costs about 6 µs more on a linear kinematics, and
 20-25 µs on one that bends (with a cheap inverse).
 
@@ -157,7 +167,8 @@ are left out: their joints keep to the joint limits.
   bounds of its first three derivatives. The same for the joints, from
   their bounds (`jointBounds` in sc_plan.c, see Joint limits).
 * `sc_plan.c`: the queue. Corners within the tolerance get a quintic blend
-  of up to half of each move; a rapid and a feed move are not blended,
+  of up to half of each move, where it is quicker than stopping
+  (blendPays); a rapid and a feed move are not blended,
   and meet at rest. In a chain of lines (chainTry) each line becomes a
   quintic through its corners (or just inside them, where the curve
   through them would leave the tolerance); the last one added ends in
@@ -215,6 +226,37 @@ are left out: their joints keep to the joint limits.
   again.
 * `scurve.c`: the planner interface motion calls (`tp.h`).
 
+## Unit-dependent constants
+
+The planner works in machine units and is not told which they are, so a
+length written as a number means 25.4 times more on an inch machine.
+These are all the constants that are lengths (or speeds, in units/s);
+the rest are shares, ratios, revolutions, angles or times. LinuxCNC does
+the same elsewhere (KINS_JACOBIAN_STEP in kins_module.h is 1e-3 pose
+units, and tpnext's anchors and sync landing are per unit); motion is
+not told the units, task alone knows them. Open: lengths that mean the
+same on an inch machine. Line numbers
+are in sc_plan.c unless marked.
+
+| Constant | Value | What it is | In inches |
+|---|---|---|---|
+| `SC_KINS_EPS` | 0.02 | difference step for the joint derivatives | 0.5 mm: coarser; on the polar kinematics of test 24 the time differs by one cycle |
+| `SC_SPLIT_MIN` | 1.0 | shortest move split on a bending kinematics | 25 mm: moves from 1 to 25 mm are not split |
+| `SC_OVER_END` | 1e-6 × (1 + D) | overshoot of a run's end a profile may have | relative for long runs, 1e-6 units for short |
+| `SC_TINY` | 1e-12 | zero test on direction components and joint rate bounds (518, 812, 870) | negligible |
+| 1e-6 | | shortest blend leg (1809, 1822); room left before a blend starts (1807); shortest rest of a smoothed line (1650); a tap back at its start (2482) | 0.025 µm; negligible |
+| 1e-9 | | position comparisons along the path (1514, 1956, 1991, 2779, 2867, 3000); a line or arc of no length, an axis that does not move (sc_geom.c 73, 77, 113, 134, 147, 395) | negligible |
+| 1e-12 | | position comparisons along the path (2566, 2773-2779, 2850, 2956, 2980, 3024) | negligible |
+| 1e-9, 1e-12 | | added to speeds compared with caps (1328, 1418, 1427, 1976, 2026-2027, 2348, 2353, 2817-2819, 2927-2933, 3056) | negligible |
+| 1e-12 | | floor of the position sync tolerance (2204) | negligible |
+| 1e-12 | | a helix with no pitch (sc_geom.c 594) | negligible |
+
+Not lengths: `SC_TOL_SHARE`, `SC_JOIN_*`, `SC_CURVE_*`, `SC_SPLIT_GAIN`
+(shares); `SC_SYNC_TOL`, `SC_LOCK_REV`, `SC_RSPAN*` and the 0.25 at 2157
+(revolutions or shares of them); `SC_SYNC_ATOL` (share of the
+acceleration); `SC_OVERRUN_TIME` (seconds); the blend search's 0.97 and
+1.0001 and the 0.999 of a piece a blend may take (shares).
+
 ## Tests
 
     src/emc/scurve/test/run-tests.sh [-v]
@@ -222,7 +264,9 @@ are left out: their joints keep to the joint limits.
 runs random tests of the profiles and a simulation of whole programs with
 override changes and pauses, running back and forwards again, threads,
 rigid taps against a simulated spindle, joint interpolated moves and the
-joints of a skewed and a polar kinematics, checking the axis (and joint)
+joints of a skewed and a polar kinematics (and a long line past the pole
+of the polar one, split where the joints let it run faster), checking
+the axis (and joint)
 motion by differences of positions against the limits. On a running
 LinuxCNC:
 
