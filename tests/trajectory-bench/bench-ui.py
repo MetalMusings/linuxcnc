@@ -101,6 +101,9 @@ for at, what, args in events:
         c.auto(linuxcnc.AUTO_REVERSE)
     elif what == "forward":
         c.auto(linuxcnc.AUTO_FORWARD)
+    elif what == "setp":
+        # a HAL pin, e.g. ini.x.max_jerk, as an operator might change it
+        subprocess.run(["halcmd", "setp", args[0], args[1]], check=True)
     else:
         fail("unknown event " + what)
 ok = wait(lambda: s.interp_state == linuxcnc.INTERP_IDLE and s.queue == 0

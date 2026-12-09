@@ -23,6 +23,14 @@
  * its own piece */
 #define SC_MOVES 2048
 #define SC_BLEND_PARTS 4
+/* a smoothed line: pieces over the first half of it, and its own */
+#define SC_SMOOTH_PARTS 2
+/* a chain of lines is smoothed over corners up to this turn, between
+ * lines no more than this many times longer than the other; its
+ * deviation is taken at this many points along a line */
+#define SC_CHAIN_ANGLE 0.5
+#define SC_CHAIN_RATIO 4.0
+#define SC_SMOOTH_SAMPLES 16
 /* at least SC_MOVES * (SC_BLEND_PARTS + 1) + 8; powers of two, so that
  * the slot of an index runs on in step when the unsigned index wraps */
 #define SC_PIECES 16384
@@ -41,8 +49,13 @@
 #define SC_JOIN_V 0.85
 #define SC_JOIN_AJ 0.7
 #define SC_JOIN_K 1.0
+/* caps within this share of each other count as the same */
+#define SC_JOIN_EQ 0.03
+/* a profile may end this share of its run past it, to rounding */
+#define SC_OVER_END 1e-6
 
 #define SC_BIG 1e30
+#define SC_TINY 1e-12
 #define SC_NONE 0xffffffffu
 /* spindle position samples kept for its speed, and the time they span */
 #define SC_RHIST 256
@@ -70,6 +83,16 @@ typedef struct {
     sc_move_in in;
     double h_in, h_out;     /* blend lengths taken from its start and end */
     sc_geom blend;          /* the blend with the move before, if h_in > 0 */
+    int jn;                 /* its junction with the move before */
+    /* a line in a chain of short ones (chainTry): from us to ue it runs
+     * the quintic sg instead, from its line at us with tangent T0 and
+     * curvature K0 to its line at ue with T1 and K1 */
+    int smooth;
+    double us, ue;
+    sc_vec P0, P1;          /* where sg starts and ends */
+    int inside;             /* it starts inside the corner */
+    sc_vec T0, K0, T1, K1;
+    sc_geom sg;
     unsigned first;         /* its first piece */
     unsigned own;           /* the piece of its own geometry */
     int dio_done;
@@ -86,6 +109,7 @@ typedef struct {
     double stretch;         /* feed speed per parameter speed, at most */
     double acap;            /* acceleration cap from canon, 0 for none */
     double kr;              /* share of the axis limits the joints leave, 1 for all */
+    double jA, jJ;          /* tangential limits the joints leave at V, SC_BIG for none */
     sc_bounds b;
     unsigned run;
 } sc_piece;
@@ -116,6 +140,22 @@ static sc_axlim axl;
 static double max_scale = 1.0;
 static EmcPose goal;
 static unsigned hb_from = SC_NONE;
+/* everything adding a move changes (layOut), to put back if it does not hold */
+typedef struct {
+    unsigned p_tail, r_tail;
+    int have_run;
+    sc_run run;
+    int have_piece;
+    sc_piece piece;
+    double h_out;
+} sc_saved;
+static sc_saved sv;
+/* the same for the last move added, to lay it out again (chainTry) */
+static struct {
+    int valid;
+    unsigned mi;
+    sc_saved s;
+} last_lay;
 static int njoint_moves;
 /* a joint interpolated move that finished: its end joints, for the status */
 static int jend_pending;
@@ -131,7 +171,7 @@ enum {
 enum { TAP_IN, TAP_REVERSING, TAP_OUT, TAP_FINAL_REVERSAL, TAP_PLACE, TAP_HALT };
 
 #if (SC_MOVES & (SC_MOVES - 1)) || (SC_PIECES & (SC_PIECES - 1)) \
-    || SC_PIECES < SC_MOVES * (SC_BLEND_PARTS + 1) + 8
+    || SC_PIECES < SC_MOVES * (SC_BLEND_PARTS + SC_SMOOTH_PARTS + 1) + 8
 #error "SC_MOVES and SC_PIECES must be powers of two, with room for every piece"
 #endif
 #define MV(i) (&moves[(i) % SC_MOVES])
@@ -255,11 +295,16 @@ static void hbWork(int budget)
     }
 }
 
+static int kin_seeded;          /* kin_q holds joints near the path */
+
 void scReset(EmcPose const *pos)
 {
+    /* the machine may be anywhere now: the joints it stands in seed the inverse */
+    kin_seeded = 0;
     m_head = m_tail = p_head = p_tail = r_head = r_tail = 0;
     m_hist = p_hist = r_hist = 0;
     hb_from = SC_NONE;
+    last_lay.valid = 0;
     njoint_moves = 0;
     jend_pending = 0;
     memset(&ex, 0, sizeof(ex));
@@ -337,6 +382,482 @@ static double kinsShare(sc_move_in const *in)
     return in->acc < A * (1.0 - 1e-9) ? in->acc / A : 1.0;
 }
 
+/* ---- the joints of a kinematics that is not the identity
+ *
+ * The joints q(u) = IK(P(u)) along a piece are bounded as the axes are,
+ * by their first three derivatives by u. These come from the inverse
+ * alone, no Jacobian: at points along the piece, differences of IK over
+ * a fixed step EPS in the directions of the path's own derivatives give
+ *     q'   = D P'
+ *     q''  = D P'' + H(P', P')
+ *     q''' = D P''' + 3 H(P', P'') + T(P', P', P')
+ * with D v = (IK(P + e v) - IK(P - e v)) / 2e, H(v, v) the second
+ * difference, H(v, w) by polarization and T the third difference along
+ * P'. The step is fixed rather than a share of the piece, so a short
+ * blend is differenced as well as a long line; for a linear kinematics
+ * (skew, gantry, corexy) D is exact and H and T vanish. Between the
+ * points the bounds grow by how much they change from one to the next. */
+
+#define SC_KINS_EPS 0.02        /* the difference step, units of the path */
+#define SC_KINS_PTS 17          /* points on a piece where the kinematics bends, at most */
+#define SC_DBL_EPS 2.220446049250313e-16
+
+static sc_kins kin;
+static double kin_q[SC_NJ];     /* the seed: the joints at the last point */
+static unsigned kin_fail;
+
+/* the last pieces' joint bounds, for when they are laid out again */
+#define SC_KINS_CACHE 8
+static struct {
+    int valid;
+    sc_geom g;
+    double u0, L;
+    double G[SC_NJ], G1[SC_NJ], G2[SC_NJ];
+} kcache[SC_KINS_CACHE];
+static unsigned kcache_next;
+
+
+void scSetKins(sc_kins const *k)
+{
+    if (k && k->n > 0 && k->inverse) {
+        int seeded = kin.n == k->n && kin.inverse == k->inverse;
+        kin = *k;
+        if (kin.n > SC_NJ) {
+            kin.n = SC_NJ;
+        }
+        kin_seeded = kin_seeded && seeded;
+        if (!seeded) {
+            memset(kcache, 0, sizeof(kcache));
+        }
+    } else {
+        kin.n = 0;
+    }
+}
+
+unsigned scKinsFailures(void)
+{
+    return kin_fail;
+}
+
+static int kinAt(sc_vec const *P, double s, sc_vec const *v, double *q)
+{
+    sc_vec x;
+    int i;
+    for (i = 0; i < SC_NAX; i++) {
+        x.v[i] = P->v[i] + s * v->v[i];
+    }
+    for (i = 0; i < kin.n; i++) {
+        q[i] = kin_q[i];
+    }
+    return kin.inverse(&x, q);
+}
+
+static double vecLen2(sc_vec const *v)
+{
+    double s = 0.0;
+    int i;
+    for (i = 0; i < SC_NAX; i++) {
+        s += v->v[i] * v->v[i];
+    }
+    return s;
+}
+
+/* D v at P, where the joints are q0, and the second difference along v,
+ * H(v, v); the step is e along v / |v|, so it is the same however long v */
+static int kinDir(sc_vec const *P, double const *q0, sc_vec const *v, double e,
+        double *d, double *h)
+{
+    double qp[SC_NJ], qm[SC_NJ], nv = sqrt(vecLen2(v));
+    sc_vec u;
+    int i;
+    if (!(nv > 0.0)) {
+        for (i = 0; i < kin.n; i++) {
+            d[i] = 0.0;
+            if (h) {
+                h[i] = 0.0;
+            }
+        }
+        return 0;
+    }
+    for (i = 0; i < SC_NAX; i++) {
+        u.v[i] = v->v[i] / nv;
+    }
+    if (kinAt(P, e, &u, qp) != 0 || kinAt(P, -e, &u, qm) != 0) {
+        return -1;
+    }
+    for (i = 0; i < kin.n; i++) {
+        d[i] = nv * (qp[i] - qm[i]) / (2.0 * e);
+        if (h) {
+            h[i] = nv * nv * (qp[i] - 2.0 * q0[i] + qm[i]) / (e * e);
+        }
+    }
+    return 0;
+}
+
+static int vecZero(sc_vec const *v)
+{
+    int i;
+    for (i = 0; i < SC_NAX; i++) {
+        if (fabs(v->v[i]) > SC_TINY) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* q', q'' and q''' at u */
+static int kinPoint(sc_geom const *g, double u, double *q1, double *q2, double *q3, int *bent,
+        int probe)
+{
+    sc_vec P, d1, d2, d3, w;
+    double q0[SC_NJ], hv[SC_NJ], t[SC_NJ], a[SC_NJ], b[SC_NJ];
+    double e = SC_KINS_EPS, scale = 1.0;
+    int i;
+    scGeomEval3(g, u, &P, &d1, &d2, &d3);
+    for (i = 0; i < kin.n; i++) {
+        q0[i] = kin_q[i];
+    }
+    if (kin.inverse(&P, q0) != 0) {
+        return -1;
+    }
+    for (i = 0; i < kin.n; i++) {
+        kin_q[i] = q0[i];
+        scale = mx(scale, fabs(q0[i]));
+    }
+    /* q', H(P', P') and T(P', P', P') from points e and 2e out along P' */
+    {
+        double q2p[SC_NJ], q2m[SC_NJ], qp[SC_NJ], qm[SC_NJ];
+        if (kinAt(&P, e, &d1, qp) != 0 || kinAt(&P, -e, &d1, qm) != 0
+                || kinAt(&P, 2.0 * e, &d1, q2p) != 0 || kinAt(&P, -2.0 * e, &d1, q2m) != 0) {
+            return -1;
+        }
+        for (i = 0; i < kin.n; i++) {
+            q1[i] = (qp[i] - qm[i]) / (2.0 * e);
+            hv[i] = (qp[i] - 2.0 * q0[i] + qm[i]) / (e * e);
+            t[i] = (q2p[i] - 2.0 * qp[i] + 2.0 * qm[i] - q2m[i]) / (2.0 * e * e * e);
+        }
+    }
+    /* what rounding leaves of the differences, as nothing */
+    for (i = 0; i < kin.n; i++) {
+        double n2 = 64.0 * SC_DBL_EPS * scale / (e * e);
+        double n3 = 64.0 * SC_DBL_EPS * scale / (e * e * e);
+        if (fabs(hv[i]) < n2) {
+            hv[i] = 0.0;
+        }
+        if (fabs(t[i]) < n3) {
+            t[i] = 0.0;
+        }
+        q2[i] = hv[i];
+        q3[i] = t[i];
+        if (hv[i] != 0.0 || t[i] != 0.0) {
+            *bent = 1;
+        }
+    }
+    if (probe && !*bent) {
+        /* q' is all a probe that finds no bend needs */
+        return 0;
+    }
+    if (!vecZero(&d2)) {
+        double d[SC_NJ];
+        /* D P'' and 3 H(P', P'') = 3/4 (H(P'+P'') - H(P'-P'')) */
+        if (kinDir(&P, q0, &d2, e, d, 0) != 0) {
+            return -1;
+        }
+        for (i = 0; i < SC_NAX; i++) {
+            w.v[i] = d1.v[i] + d2.v[i];
+        }
+        if (kinDir(&P, q0, &w, e, b, a) != 0) {
+            return -1;
+        }
+        for (i = 0; i < SC_NAX; i++) {
+            w.v[i] = d1.v[i] - d2.v[i];
+        }
+        if (kinDir(&P, q0, &w, e, b, t) != 0) {
+            return -1;
+        }
+        for (i = 0; i < kin.n; i++) {
+            double hx = 0.75 * (a[i] - t[i]);
+            if (fabs(hx) < 3.0 * 64.0 * SC_DBL_EPS * scale / (e * e)
+                    * (vecLen2(&d1) + vecLen2(&d2))) {
+                hx = 0.0;
+            }
+            if (hx != 0.0) {
+                *bent = 1;
+            }
+            q2[i] += d[i];
+            q3[i] += hx;
+        }
+    }
+    if (!vecZero(&d3)) {
+        double d[SC_NJ];
+        if (kinDir(&P, q0, &d3, e, d, 0) != 0) {
+            return -1;
+        }
+        for (i = 0; i < kin.n; i++) {
+            q3[i] += d[i];
+        }
+    }
+    return 0;
+}
+
+/* Where the kinematics is linear over a piece, D is the same all along it
+ * and q(u) = D P(u): the joints run the piece's own line, quintic or arc
+ * with D applied to what defines it, whose bounds come as exactly as the
+ * axes' do. D is taken at the middle. */
+static int kinLinear(sc_geom const *g, double u0, double L, double *G, double *G1, double *G2)
+{
+    sc_vec P, v;
+    double q0[SC_NJ], d[SC_NJ];
+    double e = SC_KINS_EPS;
+    int i, m;
+    scGeomEval(g, u0 + 0.5 * L, &P, 0, 0);
+    for (i = 0; i < kin.n; i++) {
+        q0[i] = kin_q[i];
+    }
+    if (kin.inverse(&P, q0) != 0) {
+        return -1;
+    }
+    if (g->type == SC_LINE) {
+        if (kinDir(&P, q0, &g->g, e, d, 0) != 0) {
+            return -1;
+        }
+        for (i = 0; i < kin.n; i++) {
+            G[i] = fabs(d[i]);
+            G1[i] = G2[i] = 0.0;
+        }
+        return 0;
+    }
+    if (g->type == SC_QUINTIC) {
+        /* the joints' quintic, up to nine at a time */
+        double c[6][SC_NJ];
+        int j0;
+        for (i = 0; i < kin.n; i++) {
+            c[0][i] = 0.0;
+        }
+        for (m = 1; m < 6; m++) {
+            for (i = 0; i < SC_NAX; i++) {
+                v.v[i] = g->c[m][i];
+            }
+            if (kinDir(&P, q0, &v, e, c[m], 0) != 0) {
+                return -1;
+            }
+        }
+        for (j0 = 0; j0 < kin.n; j0 += SC_NAX) {
+            sc_geom jg = *g;
+            sc_bounds b;
+            for (m = 0; m < 6; m++) {
+                for (i = 0; i < SC_NAX; i++) {
+                    jg.c[m][i] = j0 + i < kin.n ? c[m][j0 + i] : 0.0;
+                }
+            }
+            scGeomBounds(&jg, u0, u0 + L, &b);
+            for (i = 0; i < SC_NAX && j0 + i < kin.n; i++) {
+                G[j0 + i] = b.G.v[i];
+                G1[j0 + i] = b.G1.v[i];
+                G2[j0 + i] = b.G2.v[i];
+            }
+        }
+        return 0;
+    }
+    {
+        /* an arc: XYZ turn in the plane of rTan and rPerp and rise along
+         * rHelix, the other axes run straight */
+        double A[SC_NJ], B[SC_NJ], C[SC_NJ], E[SC_NJ];
+        double k = g->angle / g->L;
+        double R = g->radius;
+        double rmax = R + mx(0.0, g->spiral);
+        double rp = fabs(g->spiral / g->angle);
+        PmCartesian const *xyz[3] = {&g->rTan, &g->rPerp, &g->rHelix};
+        double *out[3] = {A, B, C};
+        for (m = 0; m < 3; m++) {
+            memset(&v, 0, sizeof(v));
+            v.v[0] = xyz[m]->x;
+            v.v[1] = xyz[m]->y;
+            v.v[2] = xyz[m]->z;
+            if (kinDir(&P, q0, &v, e, out[m], 0) != 0) {
+                return -1;
+            }
+        }
+        v = g->g;
+        v.v[0] = v.v[1] = v.v[2] = 0.0;
+        if (kinDir(&P, q0, &v, e, E, 0) != 0) {
+            return -1;
+        }
+        for (i = 0; i < kin.n; i++) {
+            double mm = sqrt(A[i] * A[i] + B[i] * B[i]) / R;
+            G[i] = k * (rp * mm + rmax * mm + fabs(C[i]) / g->angle) + fabs(E[i]);
+            G1[i] = k * k * (2.0 * rp * mm + rmax * mm);
+            G2[i] = k * k * k * (3.0 * rp * mm + rmax * mm);
+        }
+        return 0;
+    }
+}
+
+static int jointBoundsOf(sc_geom const *g, double u0, double L, double *G, double *G1, double *G2);
+
+static int jointBounds(sc_geom const *g, double u0, double L, double *G, double *G1, double *G2)
+{
+    int c, i;
+    for (c = 0; c < SC_KINS_CACHE; c++) {
+        if (kcache[c].valid && kcache[c].u0 == u0 && kcache[c].L == L
+                && memcmp(&kcache[c].g, g, sizeof(*g)) == 0) {
+            for (i = 0; i < kin.n; i++) {
+                G[i] = kcache[c].G[i];
+                G1[i] = kcache[c].G1[i];
+                G2[i] = kcache[c].G2[i];
+            }
+            return 0;
+        }
+    }
+    if (jointBoundsOf(g, u0, L, G, G1, G2) != 0) {
+        return -1;
+    }
+    c = kcache_next++ % SC_KINS_CACHE;
+    kcache[c].valid = 1;
+    kcache[c].g = *g;
+    kcache[c].u0 = u0;
+    kcache[c].L = L;
+    for (i = 0; i < kin.n; i++) {
+        kcache[c].G[i] = G[i];
+        kcache[c].G1[i] = G1[i];
+        kcache[c].G2[i] = G2[i];
+    }
+    return 0;
+}
+
+/* bounds of |q'|, |q''| and |q'''| over [u0, u0 + L] of g: exact where the
+ * kinematics shows no bend in the middle of the piece, else from points
+ * along it */
+static int jointBoundsOf(sc_geom const *g, double u0, double L, double *G, double *G1, double *G2)
+{
+    static double kq1[SC_KINS_PTS][SC_NJ], kq2[SC_KINS_PTS][SC_NJ], kq3[SC_KINS_PTS][SC_NJ];
+    double q1[SC_NJ], q2[SC_NJ], q3[SC_NJ];
+    int n, k, i, bent = 0;
+    if (!kin_seeded) {
+        sc_vec P;
+        for (i = 0; i < kin.n; i++) {
+            kin_q[i] = 0.0;
+        }
+        if (kin.seed) {
+            kin.seed(kin_q);
+        }
+        scGeomEval(g, u0, &P, 0, 0);
+        if (kin.inverse(&P, kin_q) != 0) {
+            return -1;
+        }
+        kin_seeded = 1;
+    }
+    /* the middle tells whether it bends */
+    if (kinPoint(g, u0 + 0.5 * L, q1, q2, q3, &bent, 1) != 0) {
+        kin_seeded = 0;
+        return -1;
+    }
+    if (!bent && g->type == SC_LINE) {
+        /* q' = D P' all along it, which the probe found */
+        for (i = 0; i < kin.n; i++) {
+            G[i] = fabs(q1[i]);
+            G1[i] = G2[i] = 0.0;
+        }
+        return 0;
+    }
+    if (!bent) {
+        if (kinLinear(g, u0, L, G, G1, G2) != 0) {
+            kin_seeded = 0;
+            return -1;
+        }
+        return 0;
+    }
+    /* a bend: points until q' changes by no more than a quarter from one
+     * to the next; between them a bound grows by h^2/8 times the next
+     * derivative, as far as a peak between two points can rise */
+    n = 5;
+    for (i = 0; i < kin.n; i++) {
+        kq1[2][i] = q1[i];
+        kq2[2][i] = q2[i];
+        kq3[2][i] = q3[i];
+    }
+    for (k = 0; k < n; k++) {
+        if (k != 2 && kinPoint(g, u0 + L * k / (n - 1), kq1[k], kq2[k], kq3[k], &bent, 0) != 0) {
+            kin_seeded = 0;
+            return -1;
+        }
+    }
+    while (2 * n - 1 <= SC_KINS_PTS) {
+        double worst = 0.0;
+        for (i = 0; i < kin.n; i++) {
+            double m1 = 0.0, c1 = 0.0;
+            for (k = 0; k < n; k++) {
+                m1 = mx(m1, fabs(kq1[k][i]));
+                if (k > 0) {
+                    c1 = mx(c1, fabs(kq1[k][i] - kq1[k - 1][i]));
+                }
+            }
+            if (m1 > SC_TINY) {
+                worst = mx(worst, c1 / m1);
+            }
+        }
+        if (worst <= 0.25) {
+            break;
+        }
+        /* twice as many: the points so far to the even places */
+        for (k = n - 1; k > 0; k--) {
+            memcpy(kq1[2 * k], kq1[k], sizeof(kq1[k]));
+            memcpy(kq2[2 * k], kq2[k], sizeof(kq2[k]));
+            memcpy(kq3[2 * k], kq3[k], sizeof(kq3[k]));
+        }
+        n = 2 * n - 1;
+        for (k = 1; k < n; k += 2) {
+            if (kinPoint(g, u0 + L * k / (n - 1), kq1[k], kq2[k], kq3[k], &bent, 0) != 0) {
+                kin_seeded = 0;
+                return -1;
+            }
+        }
+    }
+    {
+        double h = L / (n - 1);
+        for (i = 0; i < kin.n; i++) {
+            double m1 = 0.0, m2 = 0.0, m3 = 0.0, c3 = 0.0;
+            for (k = 0; k < n; k++) {
+                m1 = mx(m1, fabs(kq1[k][i]));
+                m2 = mx(m2, fabs(kq2[k][i]));
+                m3 = mx(m3, fabs(kq3[k][i]));
+                if (k > 0) {
+                    c3 = mx(c3, fabs(kq3[k][i] - kq3[k - 1][i]));
+                }
+            }
+            G2[i] = m3 + c3;
+            G1[i] = m2 + h * c3 / 8.0;
+            G[i] = m1 + h * h / 8.0 * G2[i];
+        }
+    }
+    return 0;
+}
+
+/* the joints' speed cap of a piece, and their tangential limits at it */
+static void jointLimits(sc_piece *p, sc_move_in const *in, double kr)
+{
+    double G[SC_NJ], G1[SC_NJ], G2[SC_NJ], acc[SC_NJ], jerk[SC_NJ], V;
+    int i, curved = 0;
+    p->jA = p->jJ = SC_BIG;
+    if (kin.n <= 0 || in->kind == SC_MOVE_JOINT || p->L <= 0.0) {
+        return;
+    }
+    if (jointBounds(p->geom, p->u0, p->L, G, G1, G2) != 0) {
+        kin_fail++;
+        return;
+    }
+    for (i = 0; i < kin.n; i++) {
+        acc[i] = kin.acc[i] * kr;
+        jerk[i] = kin.jerk[i] * kr;
+        if (G1[i] > SC_TINY || G2[i] > SC_TINY) {
+            curved = 1;
+        }
+    }
+    V = scSpeedCapN(kin.n, kin.vel, acc, jerk, G, G1, G2, axl.curve_scale);
+    p->V = mn(p->V, V);
+    scTangentLimitsN(kin.n, acc, jerk, G, G1, G2, curved || p->b.curved, p->V, &p->jA, &p->jJ);
+}
+
 static double pieceCap(sc_move_in const *in, sc_bounds const *b, double stretch, double kr)
 {
     sc_axlim ax;
@@ -385,6 +906,7 @@ static unsigned newPiece(unsigned mi, sc_geom const *g, double u0, double L, dou
             p->vls = b->vlimit_scale;
         }
     }
+    jointLimits(p, a, p->kr);
     return p_tail++;
 }
 
@@ -399,6 +921,9 @@ static void runLimitsOf(sc_piece const *p, double V, double *A, double *J)
     sc_axlim ax;
     axlScaled(p->kr, &ax);
     scTangentLimits(&ax, &p->b, V, A, J);
+    /* the joints', taken at the piece's cap, which is no lower than V */
+    *A = mn(*A, p->jA);
+    *J = mn(*J, p->jJ);
     if (p->acap > 0.0 && *A > p->acap) {
         /* canon's cap for the joints of the kinematics: the jerk comes
          * down with it, which keeps the profile's shape */
@@ -451,7 +976,11 @@ static int joinRun(unsigned pi)
         return 0;
     }
     double Am = mn(A, R->A), Jm = mn(J, R->J);
-    if (p->V < R->V * (1.0 - 1e-9)) {
+    if (fabs(p->V - R->V) <= SC_JOIN_EQ * R->V) {
+        /* as good as the same cap: a run of its own would start and end
+         * with no acceleration for next to nothing */
+        R->excess = 0.0;
+    } else if (p->V < R->V * (1.0 - 1e-9)) {
         /* a lower cap slows the whole run down: only worth it while the
          * run is shorter than slowing down for the piece and back up */
         if (R->D > SC_JOIN_K * scRamp(p->V, 0.0, R->V, Am, Jm, 0)) {
@@ -490,7 +1019,7 @@ static void placePiece(unsigned pi, int stop_in, int may_join)
     }
 }
 
-enum { J_STOP, J_STRAIGHT, J_BLEND };
+enum { J_STOP, J_STRAIGHT, J_BLEND, J_CHAIN };
 
 static double tangentAngle(sc_geom const *a, sc_geom const *b)
 {
@@ -511,10 +1040,17 @@ static double tangentAngle(sc_geom const *a, sc_geom const *b)
     return acos(mx(-1.0, mn(1.0, c)));
 }
 
+/* the blend from h before the end of pm, along the quintic it runs if
+ * smoothed, to h into m */
 static void blendGeom(sc_move const *pm, sc_move const *m, double h, sc_geom *q)
 {
     sc_vec p0, d0, dd0, p1, d1, dd1;
-    scGeomEval(&pm->in.geom, pm->in.geom.L - h, &p0, &d0, &dd0);
+    double u = pm->in.geom.L - h;
+    if (pm->smooth && u >= pm->us && u < pm->ue) {
+        scGeomEval(&pm->sg, u - pm->us, &p0, &d0, &dd0);
+    } else {
+        scGeomEval(&pm->in.geom, u, &p0, &d0, &dd0);
+    }
     scGeomEval(&m->in.geom, h, &p1, &d1, &dd1);
     scGeomQuintic(q, 2.0 * h, &p0, &d0, &dd0, &p1, &d1, &dd1);
 }
@@ -583,15 +1119,6 @@ static double blendLength(sc_move const *pm, sc_move const *m, double hmax)
     return lo;
 }
 
-/* everything the add below changes, to put back if it does not hold */
-static struct {
-    unsigned p_tail, r_tail;
-    int have_run;
-    sc_run run;
-    int have_piece;
-    sc_piece piece;
-    double h_out;
-} sv;
 
 static void save(sc_move const *pm)
 {
@@ -679,7 +1206,8 @@ static int lowerBack(unsigned lr)
 }
 
 /* lay out move m after pm with the given junction; 0 if it holds */
-static int layOut(unsigned mi, sc_move *pm, int junction, double h, int may_join)
+static int layOut(unsigned mi, sc_move *pm, int junction, double h, double hb,
+        sc_geom const *q, int may_join)
 {
     sc_move *m = MV(mi);
     unsigned lr = r_tail != r_head ? r_tail - 1 : SC_NONE;
@@ -700,11 +1228,15 @@ static int layOut(unsigned mi, sc_move *pm, int junction, double h, int may_join
     } else {
         S = ex.s;
     }
-    m->h_in = junction == J_BLEND ? h : 0.0;
+    m->h_in = junction == J_BLEND ? hb : 0.0;
     m->first = p_tail;
     if (junction == J_BLEND) {
         int k;
-        blendGeom(pm, m, h, &m->blend);
+        if (q && q != &m->blend) {
+            m->blend = *q;
+        } else {
+            blendGeom(pm, m, h, &m->blend);
+        }
         for (k = 0; k < SC_BLEND_PARTS; k++) {
             double L = m->blend.L / SC_BLEND_PARTS;
             unsigned pi = newPiece(mi, &m->blend, k * L, L, S, &pm->in, &m->in);
@@ -712,8 +1244,30 @@ static int layOut(unsigned mi, sc_move *pm, int junction, double h, int may_join
             placePiece(pi, 0, may_join || k > 0);
         }
     }
-    m->own = newPiece(mi, &m->in.geom, m->h_in, m->in.geom.L - m->h_in, S, &m->in, 0);
-    placePiece(m->own, junction == J_STOP, may_join || junction == J_BLEND);
+    m->jn = junction;
+    if (m->smooth) {
+        /* the quintic in pieces; to the end of the line, its last half is
+         * its own, else the line after it is */
+        double Ls = m->sg.L;
+        int whole = m->ue >= m->in.geom.L;
+        double l = (whole ? 0.5 * Ls : Ls) / SC_SMOOTH_PARTS;
+        int k;
+        for (k = 0; k < SC_SMOOTH_PARTS; k++) {
+            unsigned pi = newPiece(mi, &m->sg, k * l, l, S, &m->in, 0);
+            S += l;
+            placePiece(pi, k == 0 && junction == J_STOP,
+                    may_join || junction == J_BLEND || k > 0);
+        }
+        if (whole) {
+            m->own = newPiece(mi, &m->sg, 0.5 * Ls, 0.5 * Ls, S, &m->in, 0);
+        } else {
+            m->own = newPiece(mi, &m->in.geom, m->ue, m->in.geom.L - m->ue, S, &m->in, 0);
+        }
+        placePiece(m->own, 0, 1);
+    } else {
+        m->own = newPiece(mi, &m->in.geom, m->h_in, m->in.geom.L - m->h_in, S, &m->in, 0);
+        placePiece(m->own, junction == J_STOP, may_join || junction == J_BLEND);
+    }
 
     /* the speeds allowed at the new run starts, and at the old last one */
     unsigned r;
@@ -753,6 +1307,305 @@ static int layOut(unsigned mi, sc_move *pm, int junction, double h, int may_join
     return 0;
 }
 
+/* the queue from the last move's layout on, to put back */
+static struct {
+    unsigned p_tail, r_tail, hb_from, p0, r0;
+    int np, nr;
+    sc_piece pc[SC_BLEND_PARTS + SC_SMOOTH_PARTS + 2];
+    sc_run rn[SC_BLEND_PARTS + SC_SMOOTH_PARTS + 2];
+    sc_move mv, mv1;
+} ck;
+
+static int ckTake(unsigned p0, unsigned r0, unsigned mi)
+{
+    int i;
+    ck.np = (int)(p_tail - p0);
+    ck.nr = (int)(r_tail - r0);
+    if (ck.np < 0 || ck.np > SC_BLEND_PARTS + SC_SMOOTH_PARTS + 2
+            || ck.nr < 0 || ck.nr > SC_BLEND_PARTS + SC_SMOOTH_PARTS + 2) {
+        return -1;
+    }
+    ck.p_tail = p_tail;
+    ck.r_tail = r_tail;
+    ck.hb_from = hb_from;
+    ck.p0 = p0;
+    ck.r0 = r0;
+    for (i = 0; i < ck.np; i++) {
+        ck.pc[i] = *PC(p0 + i);
+    }
+    for (i = 0; i < ck.nr; i++) {
+        ck.rn[i] = *RN(r0 + i);
+    }
+    ck.mv = *MV(mi);
+    ck.mv1 = *MV(mi - 1);
+    return 0;
+}
+
+static void ckPut(unsigned mi)
+{
+    int i;
+    p_tail = ck.p_tail;
+    r_tail = ck.r_tail;
+    hb_from = ck.hb_from;
+    for (i = 0; i < ck.np; i++) {
+        *PC(ck.p0 + i) = ck.pc[i];
+    }
+    for (i = 0; i < ck.nr; i++) {
+        /* as they were; speeds allowed before them that the layout
+         * lowered stay lowered, which is safe */
+        *RN(ck.r0 + i) = ck.rn[i];
+    }
+    *MV(mi) = ck.mv;
+    *MV(mi - 1) = ck.mv1;
+}
+
+/* the motion is far enough back to lay out the last move pmi again */
+static int relayOk(unsigned pmi)
+{
+    if (!last_lay.valid || last_lay.mi != pmi || ex.rev || ex.rebuilding || ex.hr_busy
+            || ex.mode != EX_PATH || (int)(pmi - 1 - m_head) < 0) {
+        return 0;
+    }
+    sc_saved const *s = &last_lay.s;
+    if (!s->have_piece || !s->have_run || MV(pmi - 1)->own != s->p_tail - 1) {
+        return 0;
+    }
+    unsigned lr = s->r_tail - 1;
+    if ((int)(lr - r_head) < 0 || RN(lr)->entered) {
+        return 0;
+    }
+    if (ex.run != SC_NONE) {
+        return (int)(lr - ex.run) > 0;
+    }
+    return ex.v == 0.0 && !ex.waiting && ex.s <= RN(lr)->S0 + 1e-9;
+}
+
+/* the tangent T (unit in XYZ) and curvature K at b of the circle through
+ * a, b and c; a straight line if they are on one */
+static void circleAt(sc_vec const *a, sc_vec const *b, sc_vec const *c, sc_vec *T, sc_vec *K)
+{
+    double u[3], w[3], uu = 0.0, ww = 0.0, uw = 0.0;
+    int i;
+    for (i = 0; i < 3; i++) {
+        u[i] = a->v[i] - b->v[i];
+        w[i] = c->v[i] - b->v[i];
+        uu += u[i] * u[i];
+        ww += w[i] * w[i];
+        uw += u[i] * w[i];
+    }
+    memset(T, 0, sizeof(*T));
+    memset(K, 0, sizeof(*K));
+    double det = uu * ww - uw * uw;
+    double lu = sqrt(uu), lw = sqrt(ww), t[3], tt = 0.0;
+    for (i = 0; i < 3; i++) {
+        t[i] = w[i] / lw - u[i] / lu;
+        tt += t[i] * t[i];
+    }
+    if (det > 1e-12 * uu * ww) {
+        /* the centre x from b: x.u = uu / 2, x.w = ww / 2 */
+        double al = 0.5 * ww * (uu - uw) / det, be = 0.5 * uu * (ww - uw) / det;
+        double x[3], xx = 0.0, xt = 0.0;
+        for (i = 0; i < 3; i++) {
+            x[i] = al * u[i] + be * w[i];
+            xx += x[i] * x[i];
+        }
+        for (i = 0; i < 3; i++) {
+            K->v[i] = x[i] / xx;
+            xt += x[i] * t[i];
+        }
+        /* the tangent is across the radius */
+        tt = 0.0;
+        for (i = 0; i < 3; i++) {
+            t[i] -= xt / xx * x[i];
+            tt += t[i] * t[i];
+        }
+    }
+    tt = sqrt(tt);
+    for (i = 0; i < 3; i++) {
+        T->v[i] = t[i] / tt;
+    }
+}
+
+/* the largest distance in XYZ of quintic q from the line of m */
+static double smoothDev(sc_move const *m, sc_geom const *q)
+{
+    sc_geom const *g = &m->in.geom;
+    double worst = 0.0;
+    int k, i;
+    for (k = 1; k < SC_SMOOTH_SAMPLES; k++) {
+        sc_vec p;
+        double d[3], dg = 0.0, dd = 0.0;
+        scGeomEval(q, q->L * k / SC_SMOOTH_SAMPLES, &p, 0, 0);
+        for (i = 0; i < 3; i++) {
+            d[i] = p.v[i] - g->p0.v[i];
+            dg += d[i] * g->g.v[i];
+        }
+        for (i = 0; i < 3; i++) {
+            double e = d[i] - dg * g->g.v[i];
+            dd += e * e;
+        }
+        worst = mx(worst, dd);
+    }
+    return sqrt(worst);
+}
+
+/* where on line m, at u */
+static void linePoint(sc_move const *m, double u, sc_vec *p)
+{
+    if (u >= m->in.geom.L) {
+        *p = m->in.geom.p1;
+    } else {
+        scGeomEval(&m->in.geom, u, p, 0, 0);
+    }
+}
+
+/* a line in XYZ alone that a chain may smooth */
+static int chainLine(sc_move const *m)
+{
+    int i;
+    if (m->in.geom.type != SC_LINE || !(m->in.tolerance > 0.0) || m->in.sync != TC_SYNC_NONE
+            || m->in.kind != SC_MOVE_PATH) {
+        return 0;
+    }
+    for (i = 3; i < SC_NAX; i++) {
+        if (m->in.geom.g.v[i] != 0.0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int chainLay(unsigned mi, sc_move *pm, int junction, double ha, double hb,
+        sc_geom const *q)
+{
+    return layOut(mi, pm, junction, ha, hb, q, 1) == 0
+        || layOut(mi, pm, junction, ha, hb, q, 0) == 0 ? 0 : -1;
+}
+
+/*
+ * Chains of short lines, as CAM writes a curve. A blend of its own at each
+ * corner turns from straight to curved and back within a line, and the
+ * jerk that takes grows with the cube of the speed. In a chain each line
+ * runs instead a quintic from corner to corner, through the corners: there
+ * its tangent and curvature are those of the circle through the corner and
+ * the two next to it, so along the chain the curvature changes as little
+ * as the curve the corners were taken from. A line added is smoothed to
+ * end in its own direction with no curvature, at its end or, if that is
+ * outside the tolerance, at its middle and straight on from there; when
+ * the next line continues the chain, it is laid out again to run the curve
+ * to its end as the next one starts. Within the tolerance of both lines only, else the corner is
+ * blended as any other. 0 if m is laid out, else the queue is as it was.
+ */
+static int chainTry(unsigned mi, sc_move *pm, sc_move *m)
+{
+    static sc_geom qp, qm;
+    static sc_vec T, K, zero;
+    unsigned pmi = mi - 1;
+    sc_move *p1 = MV(pmi - 1);
+    if (!chainLine(pm) || !chainLine(m) || pm->h_out != 0.0
+            || tangentAngle(&pm->in.geom, &m->in.geom) > SC_CHAIN_ANGLE
+            || pm->in.geom.L > SC_CHAIN_RATIO * m->in.geom.L
+            || m->in.geom.L > SC_CHAIN_RATIO * pm->in.geom.L
+            || !relayOk(pmi)) {
+        return -1;
+    }
+    circleAt(&pm->in.geom.p0, &pm->in.geom.p1, &m->in.geom.p1, &T, &K);
+    double us = pm->smooth ? pm->us : pm->h_in;
+    sc_vec const *T0 = pm->smooth ? &pm->T0 : &pm->in.geom.g;
+    sc_vec const *K0 = pm->smooth ? &pm->K0 : &zero;
+    if (pm->in.geom.L - us < 1e-6) {
+        return -1;
+    }
+    /* through the corner if that keeps within the tolerance; else inside
+     * it by half the rise of the circle over the longer line, which puts
+     * it as far from the lines at the corners as between them (lines a
+     * CAM or canon joined have their corners on the curve, which rises
+     * up to the tolerance between them) */
+    sc_vec P, P0, Pm;
+    double ue = 0.0;
+    double k = sqrt(K.v[0] * K.v[0] + K.v[1] * K.v[1] + K.v[2] * K.v[2]);
+    double Lmax = mx(pm->in.geom.L, m->in.geom.L);
+    double tol = SC_TOL_SHARE * mn(pm->in.tolerance, m->in.tolerance);
+    int i, inside;
+    if (pm->smooth) {
+        P0 = pm->P0;
+    } else {
+        linePoint(pm, us, &P0);
+    }
+    for (inside = 0; inside < 4; inside++) {
+        /* m, until the line after it is known, ends in its own direction
+         * with no curvature: at its end, or else at its middle and runs
+         * straight on from there */
+        /* once inside, the chain keeps inside while it can: a curve that
+         * goes in and out at every other corner bends to and fro */
+        int in = (inside >> 1) ^ (pm->smooth && pm->inside);
+        double rise = in ? 0.5 * k * Lmax * Lmax / 8.0 : 0.0;
+        ue = inside & 1 ? 0.5 * m->in.geom.L : m->in.geom.L;
+        if (in && (!(k > 0.0) || rise > tol)) {
+            return -1;
+        }
+        for (i = 0; i < SC_NAX; i++) {
+            P.v[i] = pm->in.geom.p1.v[i] + (in ? rise * K.v[i] / k : 0.0);
+        }
+        linePoint(m, ue, &Pm);
+        scGeomQuintic(&qp, pm->in.geom.L - us, &P0, T0, K0, &P, &T, &K);
+        scGeomQuintic(&qm, ue, &P, &T, &K, &Pm, &m->in.geom.g, &zero);
+        if (smoothDev(pm, &qp) <= SC_TOL_SHARE * pm->in.tolerance
+                && smoothDev(m, &qm) <= SC_TOL_SHARE * m->in.tolerance) {
+            break;
+        }
+    }
+    if (inside == 4) {
+        return -1;
+    }
+    sc_saved const *s = &last_lay.s;
+    if (ckTake(s->p_tail - 1, s->r_tail - 1, pmi) != 0) {
+        return -1;
+    }
+    /* take pm out again and lay it out smoothed to the new end */
+    double ha1 = p1->h_out, hb1 = pm->h_in;
+    double hb_now = RN(s->r_tail - 1)->Hb;
+    int jn = pm->jn;
+    p_tail = s->p_tail;
+    r_tail = s->r_tail;
+    *RN(r_tail - 1) = s->run;
+    RN(r_tail - 1)->Hb = hb_now;
+    *PC(p1->own) = s->piece;
+    p1->h_out = s->h_out;
+    if (!pm->smooth) {
+        pm->smooth = 1;
+        pm->us = us;
+        pm->T0 = *T0;
+        pm->K0 = *K0;
+        pm->P0 = P0;
+    }
+    pm->ue = pm->in.geom.L;
+    pm->P1 = P;
+    pm->T1 = T;
+    pm->K1 = K;
+    pm->sg = qp;
+    if (chainLay(pmi, p1, jn, ha1, hb1, jn == J_BLEND ? &pm->blend : 0) != 0) {
+        ckPut(pmi);
+        return -1;
+    }
+    m->smooth = 1;
+    m->us = 0.0;
+    m->ue = ue;
+    m->inside = (inside >> 1) ^ (pm->smooth && pm->inside);
+    m->P0 = P;
+    m->P1 = Pm;
+    m->T0 = T;
+    m->K0 = K;
+    m->T1 = m->in.geom.g;
+    m->K1 = zero;
+    m->sg = qm;
+    if (chainLay(mi, pm, J_CHAIN, 0.0, 0.0, 0) != 0) {
+        m->smooth = 0;
+        ckPut(pmi);
+        return -1;
+    }
+    return 0;
+}
 /* forget the oldest moves done while the ring needs the room */
 static void histTrim(void)
 {
@@ -780,7 +1633,7 @@ int scAddMove(sc_move_in const *in)
     memset(m, 0, sizeof(*m));
     m->in = *in;
     sc_move *pm = m_tail != m_head ? MV(m_tail - 1) : 0;
-    int junction = J_STOP;
+    int junction = J_STOP, chained = 0;
     double h = 0.0;
     if (pm) {
         int tc = pm->in.term_cond;
@@ -797,6 +1650,9 @@ int scAddMove(sc_move_in const *in)
                 && (tc == TC_TERM_COND_PARABOLIC || tc == TC_TERM_COND_TANGENT
                     || tc == TC_TERM_COND_EXACT)) {
             junction = J_STRAIGHT;
+        } else if (!gated && (tc == TC_TERM_COND_PARABOLIC || tc == TC_TERM_COND_TANGENT)
+                && lines && chainTry(mi, pm, m) == 0) {
+            chained = 1;
         } else if (!gated && (tc == TC_TERM_COND_PARABOLIC || tc == TC_TERM_COND_TANGENT)) {
             sc_piece const *op = PC(pm->own);
             double hmax = mn(0.5 * pm->in.geom.L, 0.5 * m->in.geom.L);
@@ -822,18 +1678,24 @@ int scAddMove(sc_move_in const *in)
         }
     }
     /* try the layout asked for, then ones that change less of the queue */
-    if (layOut(mi, pm, junction, h, 1) != 0
-            && layOut(mi, pm, junction, h, 0) != 0) {
+    if (chained) {
+        /* laid out */
+    } else if (layOut(mi, pm, junction, h, h, 0, 1) != 0
+            && layOut(mi, pm, junction, h, h, 0, 0) != 0) {
         int k, ok = 0;
         for (k = 0; k < 4 && junction == J_BLEND && !ok; k++) {
             h *= 0.5;
-            ok = h > 1e-6 && layOut(mi, pm, J_BLEND, h, 0) == 0;
+            ok = h > 1e-6 && layOut(mi, pm, J_BLEND, h, h, 0, 0) == 0;
         }
-        if (!ok && layOut(mi, pm, J_STOP, 0.0, 0) != 0) {
+        if (!ok && layOut(mi, pm, J_STOP, 0.0, 0.0, 0, 0) != 0) {
             sc_print("scurve: could not queue move %d\n", in->id);
+            last_lay.valid = 0;
             return -1;
         }
     }
+    last_lay.valid = 1;
+    last_lay.mi = mi;
+    last_lay.s = sv;
     m_tail++;
     if (in->kind == SC_MOVE_JOINT) {
         njoint_moves++;
@@ -1005,6 +1867,17 @@ static int planFrom(unsigned r, double s, double v, double a, sc_cycle_in const 
     }
     if (scPlanRun(v, a, vt, D, vtop, R->A, R->J, p) == 0) {
         return 0;
+    }
+    {
+        /* a plan made again from where a cycle left it can find that the
+         * ramp it was on ends a few 1e-9 past the run: end there, which
+         * keeps the motion smooth, rather than take it for a run it
+         * cannot make */
+        double dr = scRamp(v, a, vt, R->A, R->J, 0);
+        if (dr > D && dr <= D + SC_OVER_END * (1.0 + D)
+                && scPlanRun(v, a, vt, dr, vtop, R->A, R->J, p) == 0) {
+            return 0;
+        }
     }
     /* it cannot slow down to the feed asked for in time: as low as it can */
     double vlow = scReachDown(v, a, D, R->A, R->J);
@@ -1727,6 +2600,7 @@ int scSetReverse(int rev)
         ex.hr_busy = 0;
     }
     ex.rev = rev;
+    last_lay.valid = 0;
     ex.run = SC_NONE;
     ex.waiting = 0;
     ex.force = 0;
@@ -1920,8 +2794,17 @@ void scCycle(sc_cycle_in const *in, sc_cycle_out *out)
             || (ex.end_bound && hbNext(ex.run) > ex.hb_planned * (1.0 + 1e-4) + 1e-9)
             || (!in->stepping != !ex.step_planned && ex.mode == EX_PATH);
         if (again && replan(in) != 0 && ex.force) {
-            /* the old profile is for a run that changed */
-            haltHere(RN(ex.run));
+            sc_run const *R = RN(ex.run);
+            if (!ex.prof.halt && fabs(ex.prof_s0 + ex.prof.D - runEnd(R)) <= 1e-9 * (1.0 + runEnd(R))
+                    && ex.prof.v1 <= hbNext(ex.run) * (1.0 + 1e-6) + 1e-9) {
+                /* only the speed allowed after the run changed, and the
+                 * profile still ends within it: near the end of the run
+                 * no new one may fit, keep it */
+                ex.force = 0;
+            } else {
+                /* the old profile is for a run that changed */
+                haltHere(R);
+            }
         }
     }
 

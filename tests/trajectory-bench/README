@@ -17,7 +17,8 @@ position. It is not a runtests test: it takes minutes and reports numbers.
     tests/trajectory-bench/run.py -p sc,tp1 -s 0.25:0.2:1.8
 
 -e does those things at those seconds after the start (also reverse and
-forward, which set the run direction while paused); after an abort
+forward, which set the run direction while paused, and setp:PIN:VALUE,
+which sets a HAL pin, e.g. 2:setp:ini.x.max_jerk:100000); after an abort
 without a run the end position is not checked. -s PERIOD:MIN:MAX[:SEED]
 sets a random feed override from MIN to MAX every PERIOD seconds, the
 same steps for every planner and program for one seed (default 1); a MIN

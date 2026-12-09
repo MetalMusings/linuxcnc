@@ -980,6 +980,7 @@ static struct {
     double joints[EMCMOT_MAX_JOINTS];   // the joints at canon.endPoint, as far as canon knows
     bool in_arc;                // ARC_FEED caps the arc itself; the straight helpers stand back
     bool debug;                 // EMCCANON_KINS_DEBUG in the environment: say what every segment got
+    bool no_cap;                // the planner bounds the joints itself
     motion_planning::SegmentCapLimits limits;
     // the last straight segment's answer, since its velocity and its
     // acceleration are asked for separately
@@ -989,7 +990,7 @@ static struct {
         bool capped;
         double vel, acc;
     } memo;
-} kins = { NULL, false, -1, {}, false, false, {}, { false, {}, {}, false, 0.0, 0.0 } };
+} kins = { NULL, false, -1, {}, false, false, false, {}, { false, {}, {}, false, 0.0, 0.0 } };
 
 // the machine's own module, once
 static bool kins_load(void)
@@ -999,6 +1000,17 @@ static bool kins_load(void)
     if (kins.tried) { return kins.ctx != NULL; }
     kins.tried = true;
     if (!kins_hal()) { return false; }
+    // a planner that bounds the joints itself, along the path it runs,
+    // blends included, wants no cap from here: one cap for the whole
+    // segment slows it where the joints allow more. The segment is still
+    // checked here, and what the kinematics cannot reach reported.
+    {
+        hal_query_t q;
+        memset(&q, 0, sizeof(q));
+        q.name = "scurvemod.joint-limits";
+        q.qtype = HAL_QTYPE_PIN;
+        kins.no_cap = hal_get_p(&q, NULL, NULL) == 0 && q.pp.type == HAL_BOOL && q.pp.value.b;
+    }
     kins.ctx = kinematicsUserInitString(khal.module, khal.joints, khal.comp_id, khal.name);
     if (kins.ctx && kinematicsUserIsRtOnly(kins.ctx)) {
         kinematicsUserFree(kins.ctx);
@@ -1135,6 +1147,9 @@ static bool kins_cap(KinematicsUserContext *ctx, const EmcPose *start, const Emc
                 cap.vel, cap.vel_joint, cap.vel_at, cap.acc, cap.acc_joint, cap.unanswered);
         for (int j = 0; j < kins.limits.joints; j++) { fprintf(stderr, " %.3f", kins.joints[j]); }
         fprintf(stderr, "\n");
+    }
+    if (kins.no_cap) {
+        return false;
     }
     *vel = cap.vel;
     *acc = cap.acc;

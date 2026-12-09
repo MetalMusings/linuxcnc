@@ -43,11 +43,13 @@ typedef struct {
     double c[6][SC_NAX];
 } sc_geom;
 
-/* per axis limits, 0 for none */
+/* per axis limits, 0 for none; curve_scale (0..1, 0 for 1) scales the
+ * speed the curvature of the path allows, as G64 R does */
 typedef struct {
     double vel[SC_NAX];
     double acc[SC_NAX];
     double jerk[SC_NAX];
+    double curve_scale;
 } sc_axlim;
 
 /* bounds of |dP/du|, |d2P/du2| and |d3P/du3| per axis over a piece */
@@ -69,6 +71,8 @@ void scGeomQuintic(sc_geom *g, double L, sc_vec const *p0, sc_vec const *d0,
 
 /* pose and its first two derivatives by u, any of them may be null */
 void scGeomEval(sc_geom const *g, double u, sc_vec *p, sc_vec *d1, sc_vec *d2);
+/* and the third */
+void scGeomEval3(sc_geom const *g, double u, sc_vec *p, sc_vec *d1, sc_vec *d2, sc_vec *d3);
 
 /* bounds over u in [u0, u1] */
 void scGeomBounds(sc_geom const *g, double u0, double u1, sc_bounds *b);
@@ -86,6 +90,13 @@ double scBlendDeviation(sc_geom const *q, sc_geom const *a, double ua,
  * and arcs, whose parameter is their feed length */
 double scGeomStretch(sc_geom const *g, double u0, double u1);
 double scSpeedCap(sc_axlim const *ax, sc_bounds const *b);
+/* the same over n channels (axes or joints) with limits vel, acc and
+ * jerk (0 for none) and bounds G, G1, G2 of their derivatives by u */
+double scSpeedCapN(int n, double const *vel, double const *acc, double const *jerk,
+        double const *G, double const *G1, double const *G2, double curve_scale);
+void scTangentLimitsN(int n, double const *acc, double const *jerk,
+        double const *G, double const *G1, double const *G2, int curved,
+        double V, double *A, double *J);
 /* the tangential acceleration and jerk limits of a piece at speeds up
  * to V, V no higher than its cap */
 void scTangentLimits(sc_axlim const *ax, sc_bounds const *b, double V, double *A, double *J);

@@ -178,6 +178,44 @@ void scGeomQuintic(sc_geom *g, double L, sc_vec const *p0, sc_vec const *d0,
     }
 }
 
+void scGeomEval3(sc_geom const *g, double u, sc_vec *p, sc_vec *d1, sc_vec *d2, sc_vec *d3)
+{
+    int i;
+    scGeomEval(g, u, p, d1, d2);
+    if (!d3) {
+        return;
+    }
+    for (i = 0; i < SC_NAX; i++) {
+        d3->v[i] = 0.0;
+    }
+    if (u < 0.0) {
+        u = 0.0;
+    } else if (u > g->L) {
+        u = g->L;
+    }
+    if (g->type == SC_QUINTIC) {
+        double t = u / g->L, iL = 1.0 / g->L;
+        for (i = 0; i < SC_NAX; i++) {
+            d3->v[i] = (6.0 * g->c[3][i] + t * (24.0 * g->c[4][i] + t * 60.0 * g->c[5][i]))
+                * iL * iL * iL;
+        }
+    } else if (g->type != SC_LINE) {
+        double k = g->angle / g->L;
+        double phi = k * u;
+        double cs = cos(phi), sn = sin(phi);
+        double R = g->radius;
+        double r = R + g->spiral * phi / g->angle;
+        double rp = g->spiral / g->angle;
+        double const *rt = &g->rTan.x;
+        double const *rq = &g->rPerp.x;
+        for (i = 0; i < 3; i++) {
+            double dir = (rt[i] * cs + rq[i] * sn) / R;
+            double dirp = (-rt[i] * sn + rq[i] * cs) / R;
+            d3->v[i] = k * k * k * (-3.0 * rp * dir - r * dirp);
+        }
+    }
+}
+
 void scGeomEval(sc_geom const *g, double u, sc_vec *p, sc_vec *d1, sc_vec *d2)
 {
     int i;
@@ -312,9 +350,15 @@ void scGeomBounds(sc_geom const *g, double u0, double u1, sc_bounds *b)
         }
         for (i = 0; i < SC_NAX; i++) {
             double c[6], m1, m2, m3;
-            int k;
+            int k, moves = 0;
             for (k = 0; k < 6; k++) {
                 c[k] = g->c[k][i];
+                moves |= k > 0 && c[k] != 0.0;
+            }
+            if (!moves) {
+                /* an axis that stays */
+                b->G.v[i] = 0.0;
+                continue;
             }
             quinticBounds(c, t0, t1, &m1, &m2, &m3);
             b->G.v[i] = m1 / h;
@@ -636,41 +680,51 @@ double scBlendDeviation(sc_geom const *q, sc_geom const *a, double ua,
     return sqrt(worst);
 }
 
-double scSpeedCap(sc_axlim const *ax, sc_bounds const *b)
+double scSpeedCapN(int n, double const *vel, double const *acc, double const *jerk,
+        double const *G, double const *G1, double const *G2, double curve_scale)
 {
-    double V = SC_BIG;
+    double V = SC_BIG, Vc = SC_BIG;
+    double k = curve_scale > 0.0 && curve_scale < 1.0 ? curve_scale : 1.0;
     int i;
-    for (i = 0; i < SC_NAX; i++) {
-        if (ax->vel[i] > 0.0 && b->G.v[i] > SC_TINY) {
-            V = mn(V, ax->vel[i] / b->G.v[i]);
+    for (i = 0; i < n; i++) {
+        if (vel[i] > 0.0 && G[i] > SC_TINY) {
+            V = mn(V, vel[i] / G[i]);
         }
-        if (ax->acc[i] > 0.0 && b->G1.v[i] > SC_TINY) {
-            V = mn(V, sqrt(SC_CURVE_ACC * ax->acc[i] / b->G1.v[i]));
+        if (acc[i] > 0.0 && G1[i] > SC_TINY) {
+            Vc = mn(Vc, sqrt(SC_CURVE_ACC * acc[i] / G1[i]));
         }
-        if (ax->jerk[i] > 0.0 && b->G2.v[i] > SC_TINY) {
-            V = mn(V, scCbrt(SC_CURVE_JERK * ax->jerk[i] / b->G2.v[i]));
+        if (jerk[i] > 0.0 && G2[i] > SC_TINY) {
+            Vc = mn(Vc, scCbrt(SC_CURVE_JERK * jerk[i] / G2[i]));
         }
     }
-    return V;
+    return mn(V, Vc < SC_BIG ? k * Vc : Vc);
 }
 
-void scTangentLimits(sc_axlim const *ax, sc_bounds const *b, double V, double *A, double *J)
+double scSpeedCap(sc_axlim const *ax, sc_bounds const *b)
+{
+    return scSpeedCapN(SC_NAX, ax->vel, ax->acc, ax->jerk, b->G.v, b->G1.v, b->G2.v,
+            ax->curve_scale);
+}
+
+void scTangentLimitsN(int n, double const *acc, double const *jerk,
+        double const *Gv, double const *G1v, double const *G2v, int curved,
+        double V, double *A, double *J)
 {
     double a = SC_BIG, j = SC_BIG;
     int i;
     /* of the jerk the curvature leaves, two thirds for s''' P' and one
      * third for the cross term 3 s' s'' P'' */
-    double fj = b->curved ? 2.0 / 3.0 : 1.0;
-    for (i = 0; i < SC_NAX; i++) {
-        double G = b->G.v[i], G1 = b->G1.v[i], G2 = b->G2.v[i];
-        if (ax->acc[i] > 0.0) {
-            double ra = ax->acc[i] - V * V * G1;
+    double fj = curved ? 2.0 / 3.0 : 1.0;
+    for (i = 0; i < n; i++) {
+        double G = Gv[i], G1 = G1v[i], G2 = G2v[i];
+        if (acc[i] > 0.0) {
+            double ra = acc[i] - V * V * G1;
             if (G > SC_TINY) {
                 a = mn(a, ra / G);
             }
         }
-        if (ax->jerk[i] > 0.0) {
-            double rj = ax->jerk[i] - V * V * V * G2;
+        if (jerk[i] > 0.0) {
+            double rj = jerk[i] - V * V * V * G2;
             if (G > SC_TINY) {
                 j = mn(j, fj * rj / G);
             }
@@ -681,4 +735,9 @@ void scTangentLimits(sc_axlim const *ax, sc_bounds const *b, double V, double *A
     }
     *A = a;
     *J = j;
+}
+
+void scTangentLimits(sc_axlim const *ax, sc_bounds const *b, double V, double *A, double *J)
+{
+    scTangentLimitsN(SC_NAX, ax->acc, ax->jerk, b->G.v, b->G1.v, b->G2.v, b->curved, V, A, J);
 }

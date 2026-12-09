@@ -114,6 +114,22 @@ typedef struct {
     int joint_abort;        /* the abort stopped in a joint interpolated move */
 } sc_cycle_out;
 
+/* The kinematics the joints of the path are bounded through, n 0 for
+ * none (the identity: the axis limits are the joint limits). inverse
+ * reads q as the seed; seed, if not null, gives the joints the machine
+ * stands in. Limits 0 for none. */
+#define SC_NJ 16
+typedef struct {
+    int n;
+    int (*inverse)(sc_vec const *p, double *q);
+    void (*seed)(double *q);
+    double vel[SC_NJ], acc[SC_NJ], jerk[SC_NJ];
+} sc_kins;
+/* for moves queued from now on */
+void scSetKins(sc_kins const *k);
+/* pieces the inverse failed on, which keep to the axis limits only */
+unsigned scKinsFailures(void);
+
 /* forget everything, at rest at pos */
 void scReset(EmcPose const *pos);
 void scSetAxisLimits(sc_axlim const *ax);

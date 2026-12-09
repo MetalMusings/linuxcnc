@@ -16,6 +16,7 @@
  * 11 a thread blended into a taper keeps the taper's limits in the blend
  * 12 a rigid tap behind an accelerating spindle keeps to the speed bound
  * 13 a tap or thread after a dwell waits for the index again
+ * 22 a circle in short chords runs through them at the feed
  */
 #include <math.h>
 #include <stdio.h>
@@ -1495,9 +1496,166 @@ static void testBlendJointCap(void)
     CHECK(peak[0] > 600, "uncapped: an axis reaches only %.1f mm/s2, the axes allow 2000", peak[0]);
 }
 
+/* 22: a circle written as chords of 0.5-1 mm runs at the feed through
+ * them, within the tolerance of the chords and the limits, also with the
+ * moves coming in slower than the motion takes them */
+/* 23: the joints of a kinematics that is not the identity keep to their
+ * own limits, tighter than the axes', on lines, corner blends and a chain
+ * of chords: a skewed one (linear) and a polar one about (0, -60) */
+static int kinsType;
+static int verbose;
+static int kinsInv(sc_vec const *p, double *q)
+{
+    double x = p->v[0], y = p->v[1];
+    if (kinsType == 0) {
+        q[0] = x + 0.5 * y;
+        q[1] = y;
+    } else {
+        q[0] = hypot(x, y + 60.0);
+        q[1] = 60.0 * atan2(x, y + 60.0);
+    }
+    q[2] = p->v[2];
+    return 0;
+}
+
+static void kinsPath(EmcPose *p, int *id, double F)
+{
+    int k;
+    line(p, 30, 0, 0, ++*id, F, 0.05);
+    line(p, 30, 25, 0, ++*id, F, 0.05);
+    line(p, -20, 5, 0, ++*id, F, 0.05);
+    line(p, -20, 25, 0, ++*id, F, 0.05);
+    for (k = 1; k <= 60; k++) {
+        double th = M_PI * k / 30.0;
+        line(p, -20 + 10.0 * cos(th), 15 + 10.0 * sin(th) + 10.0, 0, ++*id, F, 0.02);
+    }
+    line(p, 0, 0, 0, ++*id, F, 0.05);
+}
+
+static void testKinsJoints(void)
+{
+    int type, with;
+    for (type = 0; type < 2; type++) {
+        double over[2] = {0, 0};
+        long t[2] = {0, 0};
+        for (with = 0; with < 2; with++) {
+            const double F = 180.0;
+            EmcPose p, q;
+            sc_cycle_in in;
+            sc_cycle_out out;
+            sc_kins k;
+            lim l;
+            int id = 0, i;
+            long c;
+            sc_vec v;
+            memset(&p, 0, sizeof(p));
+            setup(200, 1500, 50000, &p);
+            kinsType = type;
+            memset(&k, 0, sizeof(k));
+            k.n = 3;
+            k.inverse = kinsInv;
+            for (i = 0; i < 3; i++) {
+                k.vel[i] = 120;
+                k.acc[i] = 900;
+                k.jerk[i] = 25000;
+            }
+            scSetKins(with ? &k : 0);
+            kinsPath(&p, &id, F);
+            limInit(&l, 120, 900, 25000);
+            cycleIn(&in);
+            for (c = 0; c < 400000; c++) {
+                scCycle(&in, &out);
+                scVecFromPose(&v, &out.pos);
+                kinsInv(&v, &q.tran.x);
+                limStep(&l, &q);
+                if (out.done && c > 10) {
+                    break;
+                }
+            }
+            CHECK(out.done, "kins %d %d: did not finish", type, with);
+            over[with] = fmax(l.rv, fmax(l.ra, l.rj));
+            t[with] = c;
+            if (with) {
+                CHECK(limOk(&l), "kins %d: joints v %.4f a %.4f j %.4f of their limits", type,
+                        l.rv, l.ra, l.rj);
+                CHECK(scKinsFailures() == 0, "kins %d: %u failures", type, scKinsFailures());
+                if (verbose) {
+                    printf("kins %d: joints v %.3f a %.3f j %.3f of their limits\n", type, l.rv, l.ra, l.rj);
+                }
+            }
+        }
+        scSetKins(0);
+        /* the test means something: without them the joints go over */
+        CHECK(over[0] > 1.05, "kins %d: joints only %.3f of their limits unbounded", type, over[0]);
+        if (verbose) {
+            printf("kins %d: %.3f s bounded, %.3f s not (joints at %.2f of their limits)\n", type,
+                    t[1] * DT, t[0] * DT, over[0]);
+        }
+    }
+}
+
+static void testChordChain(void)
+{
+    int slow;
+    for (slow = 0; slow < 2; slow++) {
+        const double R = 4.0, F = 50.0, tol = 0.05;
+        EmcPose p;
+        sc_cycle_in in;
+        sc_cycle_out out;
+        lim l;
+        unsigned seed = 12345;
+        double th = 0.0, vmid = 1e9, rmin = 1e9, rmax = 0.0;
+        int id = 0, n = 0, done_adding = 0;
+        long c;
+        memset(&p, 0, sizeof(p));
+        p.tran.x = R;
+        setup(200, 1500, 50000, &p);
+        limInit(&l, 200, 1500, 50000);
+        cycleIn(&in);
+        for (c = 0; c < 200000; c++) {
+            int burst = slow ? (c % 25 == 0) : 1000;
+            while (burst-- > 0 && !done_adding) {
+                double ch;
+                seed = seed * 1103515245u + 12345u;
+                ch = 0.5 + 0.5 * ((seed >> 8) & 0xffff) / 65535.0;
+                th += 2.0 * asin(0.5 * ch / R);
+                if (th > 6.0 * M_PI) {
+                    th = 6.0 * M_PI;
+                    done_adding = 1;
+                }
+                line(&p, R * cos(th), R * sin(th), 0, ++id, F, tol);
+            }
+            scCycle(&in, &out);
+            limStep(&l, &out.pos);
+            if (out.id > 0) {
+                double r = hypot(out.pos.tran.x, out.pos.tran.y);
+                double a = atan2(out.pos.tran.y, out.pos.tran.x);
+                rmin = fmin(rmin, r);
+                rmax = fmax(rmax, r);
+                n++;
+                /* the middle turn, at speed */
+                if (!slow && out.id > id / 3 && out.id < 2 * id / 3 && a == a) {
+                    vmid = fmin(vmid, out.v);
+                }
+            }
+            if (done_adding && out.done && c > 10) {
+                break;
+            }
+        }
+        CHECK(out.done, "chain %d: did not finish", slow);
+        CHECK(limOk(&l), "chain %d: v %.4f a %.4f j %.4f of the limits", slow, l.rv, l.ra, l.rj);
+        CHECK(rmin > R - tol && rmax < R + 1e-9, "chain %d: radius %.4f..%.4f, chords within %.3f", slow,
+                rmin, rmax, tol);
+        CHECK(fabs(out.pos.tran.x - R) < 1e-9 && fabs(out.pos.tran.y) < 1e-6,
+                "chain %d: ends at %.9f %.9f", slow, out.pos.tran.x, out.pos.tran.y);
+        if (!slow) {
+            CHECK(vmid > 0.98 * F, "chain: %.2f mm/s on the middle turn, feed %.0f", vmid, F);
+        }
+    }
+}
 int main(int argc, char **argv)
 {
-    int verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
+    verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
     testStopInDecel();
     testShortReverse();
     testReverseOverride();
@@ -1518,6 +1676,8 @@ int main(int argc, char **argv)
     testRapidFeedCorner();
     testSliderZero();
     testBlendJointCap();
+    testChordChain();
+    testKinsJoints();
     testTapSpeedBound();
     testSyncAfterDwell();
     if (verbose || failures) {

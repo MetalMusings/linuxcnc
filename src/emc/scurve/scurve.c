@@ -50,8 +50,36 @@ static struct {
     hal_real_t sync_err;        /* the thread's error now, 0 when not following */
     hal_real_t sync_err_max;    /* and its largest size */
     hal_bool_t reset;           /* clears the counts and maxima */
+    hal_real_t cycle_time;      /* seconds the planner took this cycle */
+    hal_real_t cycle_time_max;  /* and the most it took in one cycle */
+    hal_real_t queue_time_max;  /* the most queueing one move took */
+    hal_bool_t joint_limits;    /* the planner bounds the joints itself */
+    hal_uint_t kins_failures;   /* pieces the inverse failed on */
 } *mon;
+
+/* the planner's own share of motion-controller and of the command
+ * handler, on the clock HAL times its functions with */
 static int mon_ok;
+static double mon_tc, mon_tq;
+
+static void monTimes(long long t0, long long t1, int queue)
+{
+    double t = (t1 - t0) * 1e-9;
+    if (!mon_ok) {
+        return;
+    }
+    if (hal_get_bool(mon->reset)) {
+        mon_tc = mon_tq = 0.0;
+    }
+    if (queue) {
+        if (t > mon_tq) mon_tq = t;
+        hal_set_real(mon->queue_time_max, mon_tq);
+        return;
+    }
+    if (t > mon_tc) mon_tc = t;
+    hal_set_real(mon->cycle_time, t);
+    hal_set_real(mon->cycle_time_max, mon_tc);
+}
 static unsigned mon_count;
 static double mon_v, mon_a, mon_j, mon_e;
 static sc_axlim mon_ax;
@@ -156,29 +184,127 @@ void tpMotData(emcmot_status_t *pstatus, emcmot_config_t *pconfig)
     emcmotConfig = pconfig;
 }
 
+/* the kinematics, from a motion that gives it */
+static tp_kins_t kins;
+static int have_kins;
+
+void tpMotKins(tp_kins_t const *k)
+{
+    have_kins = k && k->inverse && k->joints && k->identity;
+    if (have_kins) {
+        kins = *k;
+    }
+}
+
+static int kinsInverse(sc_vec const *p, double *q)
+{
+    EmcPose pose;
+    double j[EMCMOT_MAX_JOINTS];
+    int i, n = kins.joints(), r;
+    scPoseFromVec(&pose, p);
+    for (i = 0; i < EMCMOT_MAX_JOINTS; i++) {
+        j[i] = i < n && i < SC_NJ ? q[i] : 0.0;
+    }
+    r = kins.inverse(&pose, j);
+    for (i = 0; i < n && i < SC_NJ; i++) {
+        q[i] = j[i];
+    }
+    return r;
+}
+
+static void kinsSeed(double *q)
+{
+    double j[EMCMOT_MAX_JOINTS];
+    int i, n = kins.joints();
+    if (!kins.joint_pos) {
+        return;
+    }
+    memset(j, 0, sizeof(j));
+    kins.joint_pos(j);
+    for (i = 0; i < n && i < SC_NJ; i++) {
+        q[i] = j[i];
+    }
+}
+
 /* ------------------------------------------------------------ setup */
+
+/* G64 R and [TRAJ]PLANNER_TYPE: 0 is the trapezoidal planner, which this
+ * one is with a jerk the servo cannot tell from a step. The type the
+ * machine starts in is taken as jerk-limited, as it defaults to 0 in
+ * configurations that never meant the trapezoidal planner; once it
+ * changes, it is followed. */
+static int pt_start = -1, pt_follow;
+
+static int trapezoidal(void)
+{
+    int pt;
+    if (!emcmotStatus) {
+        return 0;
+    }
+    pt = emcmotStatus->planner_type;
+    if (pt_start < 0) {
+        pt_start = pt;
+    } else if (pt != pt_start) {
+        pt_follow = 1;
+    }
+    return pt_follow && pt == 0;
+}
+
+/* the jerk a limit gives: the [TRAJ] jerk where it gives none, and full
+ * acceleration within a cycle where that is higher than the servo can
+ * tell, or the trapezoidal planner is asked for */
+static double jerkOf(double jerk, double acc, double dt, int trap)
+{
+    if (jerk <= 0.0 && emcmotStatus && emcmotStatus->jerk > 0.0) {
+        jerk = emcmotStatus->jerk;
+    }
+    if (acc > 0.0 && dt > 0.0 && (trap || jerk <= 0.0 || jerk > acc / dt)) {
+        jerk = acc / dt;
+    }
+    return jerk;
+}
 
 static void readLimits(TP_STRUCT const * const tp)
 {
     sc_axlim ax;
-    int i;
+    int i, trap = trapezoidal();
+    memset(&ax, 0, sizeof(ax));
     for (i = 0; i < SC_NAX; i++) {
         ax.vel[i] = _axis_get_vel_limit ? _axis_get_vel_limit(i) : 0.0;
         ax.acc[i] = _axis_get_acc_limit ? _axis_get_acc_limit(i) : 0.0;
-        ax.jerk[i] = _axis_get_jerk_limit ? _axis_get_jerk_limit(i) : 0.0;
-        if (ax.jerk[i] <= 0.0 && emcmotStatus && emcmotStatus->jerk > 0.0) {
-            /* no axis jerk set: the [TRAJ] jerk */
-            ax.jerk[i] = emcmotStatus->jerk;
+        ax.jerk[i] = jerkOf(_axis_get_jerk_limit ? _axis_get_jerk_limit(i) : 0.0, ax.acc[i],
+                tp->cycleTime, trap);
+    }
+    /* G64 R scales the speed the curvature allows */
+    ax.curve_scale = emcmotStatus ? emcmotStatus->scurve_peak_scale : 1.0;
+    scSetAxisLimits(&ax);
+    if (have_kins && !kins.identity()) {
+        static sc_kins k;
+        int n = kins.joints();
+        k.n = n < SC_NJ ? n : SC_NJ;
+        k.inverse = kinsInverse;
+        k.seed = kinsSeed;
+        for (i = 0; i < k.n; i++) {
+            k.vel[i] = kins.joint_vel_limit ? kins.joint_vel_limit(i) : 0.0;
+            k.acc[i] = kins.joint_acc_limit ? kins.joint_acc_limit(i) : 0.0;
+            k.jerk[i] = jerkOf(kins.joint_jerk_limit ? kins.joint_jerk_limit(i) : 0.0, k.acc[i],
+                    tp->cycleTime, trap);
         }
-        if (ax.acc[i] > 0.0 && tp->cycleTime > 0.0
-                && (ax.jerk[i] <= 0.0 || ax.jerk[i] > ax.acc[i] / tp->cycleTime)) {
-            /* no jerk limit (the [TRAJ] default is 1e9), or one higher than
-             * the servo can tell: full acceleration within a cycle, which
-             * is the trapezoidal profile as the servo sees it */
-            ax.jerk[i] = ax.acc[i] / tp->cycleTime;
+        scSetKins(&k);
+    } else {
+        scSetKins(0);
+    }
+    if (mon) {
+        unsigned f = scKinsFailures();
+        hal_set_bool(mon->joint_limits, have_kins);
+        if (f != hal_get_uint(mon->kins_failures)) {
+            if (hal_get_uint(mon->kins_failures) == 0) {
+                rtapi_print_msg(RTAPI_MSG_ERR, "scurvemod: the inverse kinematics failed along "
+                        "the path: there it keeps to the axis limits only\n");
+            }
+            hal_set_uint(mon->kins_failures, f);
         }
     }
-    scSetAxisLimits(&ax);
     mon_ax = ax;
     scSetMaxFeedScale(emcmotConfig ? emcmotConfig->maxFeedScale : 1.0);
 }
@@ -417,7 +543,10 @@ static int queueMove(TP_STRUCT * const tp, sc_move_in *m, EmcPose end, int canon
         m->syncdio.anychanged = 0;
     }
     readLimits(tp);
-    if (scAddMove(m) != 0) {
+    long long t0 = rtapi_get_time();
+    int bad = scAddMove(m) != 0;
+    monTimes(t0, rtapi_get_time(), 1);
+    if (bad) {
         return TP_ERR_FAIL;
     }
     tp->goalPos = end;
@@ -685,7 +814,9 @@ int tpRunCycle(TP_STRUCT * const tp, long period)
     in.request_index = requestIndex;
     in.scale_spindle = scaleSpindle;
 
+    long long t0 = rtapi_get_time();
     scCycle(&in, &out);
+    monTimes(t0, rtapi_get_time(), 0);
     monStep(&out, tp->cycleTime);
 
     joints_n = out.njoints;
@@ -950,6 +1081,7 @@ int tcqFull(TC_QUEUE_STRUCT const * const tcq)
 
 EXPORT_SYMBOL(tpMotFunctions);
 EXPORT_SYMBOL(tpMotData);
+EXPORT_SYMBOL(tpMotKins);
 EXPORT_SYMBOL(tpAbort);
 EXPORT_SYMBOL(tpActiveDepth);
 EXPORT_SYMBOL(tpAddCircle);
@@ -1007,7 +1139,12 @@ int rtapi_app_main(void)
             || hal_pin_new_real(comp_id, HAL_OUT, &mon->jerk_ratio, 0.0, "scurvemod.jerk-ratio-max")
             || hal_pin_new_real(comp_id, HAL_OUT, &mon->sync_err, 0.0, "scurvemod.sync-error")
             || hal_pin_new_real(comp_id, HAL_OUT, &mon->sync_err_max, 0.0, "scurvemod.sync-error-max")
-            || hal_pin_new_bool(comp_id, HAL_IN, &mon->reset, 0, "scurvemod.reset-max")) {
+            || hal_pin_new_bool(comp_id, HAL_IN, &mon->reset, 0, "scurvemod.reset-max")
+            || hal_pin_new_real(comp_id, HAL_OUT, &mon->cycle_time, 0.0, "scurvemod.cycle-time")
+            || hal_pin_new_real(comp_id, HAL_OUT, &mon->cycle_time_max, 0.0, "scurvemod.cycle-time-max")
+            || hal_pin_new_real(comp_id, HAL_OUT, &mon->queue_time_max, 0.0, "scurvemod.queue-time-max")
+            || hal_pin_new_bool(comp_id, HAL_OUT, &mon->joint_limits, 0, "scurvemod.joint-limits")
+            || hal_pin_new_uint(comp_id, HAL_OUT, &mon->kins_failures, 0, "scurvemod.kins-failures")) {
         rtapi_print_msg(RTAPI_MSG_ERR, "scurvemod: could not make its pins\n");
         hal_exit(comp_id);
         return -1;

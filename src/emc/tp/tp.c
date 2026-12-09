@@ -98,6 +98,12 @@ void tpMotData(emcmot_status_t *pstatus
 }
 //=========================================================
 
+/* the default planner bounds no joints itself: canon caps for them */
+void tpMotKins(tp_kins_t const *kins)
+{
+    (void)kins;
+}
+
 /** static function primitives (ugly but less of a pain than moving code around)*/
 STATIC int tpComputeBlendVelocity(
         TC_STRUCT const *tc,
@@ -4776,6 +4782,7 @@ int tpIsMoving(TP_STRUCT const * const tp)
 // api: functions called by motion:
 EXPORT_SYMBOL(tpMotFunctions);
 EXPORT_SYMBOL(tpMotData);
+EXPORT_SYMBOL(tpMotKins);
 
 EXPORT_SYMBOL(tpAbort);
 EXPORT_SYMBOL(tpActiveDepth);
