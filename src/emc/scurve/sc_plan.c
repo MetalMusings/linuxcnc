@@ -1185,18 +1185,23 @@ static double rampTime(double v0, double vt, double A, double J, double *d)
  * path: down to the blend's speed, through it, and up again, against down
  * to rest and up again.
  */
-static int blendPays(sc_move const *pm, sc_move const *m, double h)
+/* the feed asked for at a corner; the caps leave room for the override */
+static double cornerFeed(sc_move const *pm, sc_move const *m)
+{
+    return mn(pm->in.vel > 0.0 ? pm->in.vel : SC_BIG, m->in.vel > 0.0 ? m->in.vel : SC_BIG);
+}
+
+/* the speed a blend of legs h allows at its slowest part, at the feed
+ * asked for, and the time through it at each part's own in *tb; 0 if
+ * none */
+static double blendCap(sc_move const *pm, sc_move const *m, double h, double *tb)
 {
     sc_geom q;
     sc_bounds b;
-    sc_axlim ax;
-    sc_piece const *op = PC(pm->own);
     double kr = mn(kinsShare(&pm->in), kinsShare(&m->in));
-    double vb = SC_BIG, tb = 0.0, A, J, A2, J2, V, d0, db;
-    /* at the feed asked for; the caps leave room for the override */
-    double F = mn(pm->in.vel > 0.0 ? pm->in.vel : SC_BIG, m->in.vel > 0.0 ? m->in.vel : SC_BIG);
+    double F = cornerFeed(pm, m), vb = SC_BIG;
     int k;
-
+    *tb = 0.0;
     blendGeom(pm, m, h, &q);
     for (k = 0; k < SC_BLEND_PARTS; k++) {
         double L = q.L / SC_BLEND_PARTS;
@@ -1206,10 +1211,25 @@ static int blendPays(sc_move const *pm, sc_move const *m, double h)
         v = mn(pieceCap(&pm->in, &b, st, kr), pieceCap(&m->in, &b, st, kr));
         v = mn(v, F);
         if (!(v > 0.0)) {
-            return 0;
+            return 0.0;
         }
         vb = mn(vb, v);
-        tb += L / v;
+        *tb += L / v;
+    }
+    return vb;
+}
+
+static int blendPays(sc_move const *pm, sc_move const *m, double h)
+{
+    sc_bounds b;
+    sc_axlim ax;
+    sc_piece const *op = PC(pm->own);
+    double kr = mn(kinsShare(&pm->in), kinsShare(&m->in));
+    double tb, A, J, A2, J2, V, d0, db;
+    double F = cornerFeed(pm, m);
+    double vb = blendCap(pm, m, h, &tb);
+    if (!(vb > 0.0)) {
+        return 0;
     }
     /* the moves next to the corner */
     axlScaled(kr, &ax);
@@ -1609,6 +1629,51 @@ static int chainLay(unsigned mi, sc_move *pm, int junction, double ha, double hb
 }
 
 /*
+ * Whether the chain's quintics qp (pm's, to the corner) and qm (m's, from
+ * it) allow at least the speed a blend of the corner would. Through the
+ * corners the chain follows every turn of the lines, which is right for a
+ * curve written as chords; lines that zigzag within the tolerance (to and
+ * fro, or the noise of a CAM) a blend cuts across, and runs faster.
+ */
+static int chainPays(sc_move const *p1, sc_move const *pm, sc_move const *m,
+        sc_vec const *K, sc_geom const *qp, sc_geom const *qm)
+{
+    sc_bounds b;
+    sc_vec T0, K0;
+    double kr = mn(kinsShare(&pm->in), kinsShare(&m->in));
+    double F = cornerFeed(pm, m), vc, vb, tb, dot = 0.0;
+    int i;
+    /* to and fro: the turn at the corner before is the other way. A curve
+     * through its chords turns one way, but at an inflection */
+    if (!chainLine(p1) || p1 == pm) {
+        return 1;
+    }
+    circleAt(&p1->in.geom.p0, &pm->in.geom.p0, &pm->in.geom.p1, &T0, &K0);
+    for (i = 0; i < SC_NAX; i++) {
+        dot += K0.v[i] * K->v[i];
+    }
+    if (dot >= 0.0) {
+        return 1;
+    }
+    double hmax = mn(0.5 * pm->in.geom.L, 0.5 * m->in.geom.L);
+    hmax = mn(hmax, 0.999 * PC(pm->own)->L);
+    scGeomBounds(qp, 0.0, qp->L, &b);
+    vc = pieceCap(&pm->in, &b, scGeomStretch(qp, 0.0, qp->L), kr);
+    scGeomBounds(qm, 0.0, qm->L, &b);
+    vc = mn(vc, pieceCap(&m->in, &b, scGeomStretch(qm, 0.0, qm->L), kr));
+    vc = mn(vc, F);
+    if (vc >= F || hmax <= 1e-6) {
+        return 1;
+    }
+    double h = blendLength(pm, m, hmax);
+    if (h <= 1e-6) {
+        return 1;
+    }
+    vb = blendCap(pm, m, h, &tb);
+    return !(vb > vc * (1.0 + 1e-6));
+}
+
+/*
  * Chains of short lines, as CAM writes a curve. A blend of its own at each
  * corner turns from straight to curved and back within a line, and the
  * jerk that takes grows with the cube of the speed. In a chain each line
@@ -1682,6 +1747,9 @@ static int chainTry(unsigned mi, sc_move *pm, sc_move *m)
         }
     }
     if (inside == 4) {
+        return -1;
+    }
+    if (!chainPays(p1, pm, m, &K, &qp, &qm)) {
         return -1;
     }
     sc_saved const *s = &last_lay.s;
@@ -2972,7 +3040,10 @@ void scCycle(sc_cycle_in const *in, sc_cycle_out *out)
             if (ex.s > runEnd(R) + 1e-12) {
                 /* a halt ran past the end of the run: on into the next */
                 if (ex.run + 1 == r_tail) {
-                    sc_print("scurve: stopped %g past the end\n", ex.s - runEnd(R));
+                    /* told when more than rounding over the path so far */
+                    if (ex.s - runEnd(R) > 1e-9 * (1.0 + fabs(runEnd(R)))) {
+                        sc_print("scurve: stopped %g past the end\n", ex.s - runEnd(R));
+                    }
                     ex.s = runEnd(R);
                     ex.v = ex.a = ex.j = 0.0;
                     ex.run = SC_NONE;

@@ -169,7 +169,11 @@ are left out: their joints keep to the joint limits.
 * `sc_plan.c`: the queue. Corners within the tolerance get a quintic blend
   of up to half of each move, where it is quicker than stopping
   (blendPays); a rapid and a feed move are not blended,
-  and meet at rest. In a chain of lines (chainTry) each line becomes a
+  and meet at rest. A chain is not taken where the lines go to and fro
+  (the turn at the corner before is the other way) and a blend allows
+  more speed (chainPays): lines that zigzag within the tolerance a blend
+  cuts across (a planner load test of 800 such lines: 26.1 -> 22.0 s).
+  In a chain of lines (chainTry) each line becomes a
   quintic through its corners (or just inside them, where the curve
   through them would leave the tolerance); the last one added ends in
   its own direction with no curvature, and is laid out again to the corner's

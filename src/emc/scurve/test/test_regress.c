@@ -1672,6 +1672,46 @@ static void testKinsSplit(void)
     }
 }
 
+/* 25: lines that zigzag within the tolerance, 0.25 mm long with 10 degree
+ * corners, as in a planner load test: a chain through the corners follows
+ * every turn and its jerk keeps it at some 80 % of the feed; blends cut
+ * across and it runs at the feed */
+static void testZigzagChain(void)
+{
+    const double F = 567.0 / 60.0;
+    EmcPose p;
+    sc_cycle_in in;
+    sc_cycle_out out;
+    lim l;
+    double vmin = 1e9;
+    long c;
+    int k;
+    memset(&p, 0, sizeof(p));
+    setup(200, 2000, 50000, &p);
+    for (k = 1; k <= 400; k++) {
+        line(&p, 0.24905 * k, k & 1 ? 0.0218 : 0.0, 0, k, F, 0.05);
+    }
+    limInit(&l, 200, 2000, 50000);
+    cycleIn(&in);
+    memset(&out, 0, sizeof(out));
+    for (c = 0; c < 100000; c++) {
+        scCycle(&in, &out);
+        limStep(&l, &out.pos);
+        if (out.pos.tran.x > 20 && out.pos.tran.x < 80) {
+            vmin = fmin(vmin, out.v);
+        }
+        if (out.done && c > 10) {
+            break;
+        }
+    }
+    CHECK(out.done, "zigzag: did not finish");
+    CHECK(limOk(&l), "zigzag: v %.4f a %.4f j %.4f", l.rv, l.ra, l.rj);
+    CHECK(vmin > 0.98 * F, "zigzag: %.3f mm/s at the slowest, the feed is %.3f", vmin, F);
+    if (verbose) {
+        printf("zigzag: %.3f s, %.3f mm/s at the slowest of %.3f\n", c * DT, vmin, F);
+    }
+}
+
 static void testChordChain(void)
 {
     int slow;
@@ -1757,6 +1797,7 @@ int main(int argc, char **argv)
     testChordChain();
     testKinsJoints();
     testKinsSplit();
+    testZigzagChain();
     testTapSpeedBound();
     testSyncAfterDwell();
     if (verbose || failures) {
