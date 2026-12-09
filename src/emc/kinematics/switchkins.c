@@ -324,6 +324,32 @@ int kinematicsInverse(const EmcPose * pos,
     return r;
 } // kinematicsInverse()
 
+static kins_scratch plan_scratch[SWITCHKINS_MAX_TYPES];
+static int plan_inited;
+
+/* a type provided the older way, by its own functions, may keep state
+   of its own between calls: it is not asked */
+int kinematicsInversePlan(const EmcPose * pos,
+                          double *joint,
+                          const KINEMATICS_INVERSE_FLAGS * iflags,
+                          KINEMATICS_FORWARD_FLAGS * fflags)
+{
+    int i;
+    if (   switchkins_type < 0
+        || switchkins_type >= kins_count
+        || !kops[switchkins_type]) {
+        return -1;
+    }
+    if (!plan_inited) {
+        for (i = 0; i < SWITCHKINS_MAX_TYPES; i++) { kinsScratchInit(&plan_scratch[i]); }
+        plan_inited = 1;
+    }
+    read_block(switchkins_type);
+    return kinsOpsInverse(kops[switchkins_type], &rt_params,
+                          &plan_scratch[switchkins_type],
+                          pos, joint, iflags, fflags);
+}
+
 int kinematicsToolFrame(const double *joint,
                         PmRotationMatrix *rot,
                         const KINEMATICS_FORWARD_FLAGS *fflags)
@@ -587,6 +613,7 @@ EXPORT_SYMBOL(kinematicsSwitch);
 EXPORT_SYMBOL(kinematicsType);
 EXPORT_SYMBOL(kinematicsForward);
 EXPORT_SYMBOL(kinematicsInverse);
+EXPORT_SYMBOL(kinematicsInversePlan);
 EXPORT_SYMBOL(kinematicsToolFrame);
 EXPORT_SYMBOL(kinematicsWorkFrame);
 EXPORT_SYMBOL(kinematicsToolFrameInverse);

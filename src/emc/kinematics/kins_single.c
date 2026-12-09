@@ -95,6 +95,23 @@ int kinematicsInverse(const EmcPose *pos,
     return r;
 }
 
+static kins_scratch plan_scratch;
+static int plan_inited;
+
+int kinematicsInversePlan(const EmcPose *pos,
+                          double *joint,
+                          const KINEMATICS_INVERSE_FLAGS *iflags,
+                          KINEMATICS_FORWARD_FLAGS *fflags)
+{
+    if (!inited) { return -1; }
+    if (!plan_inited) {
+        kinsScratchInit(&plan_scratch);
+        plan_inited = 1;
+    }
+    read_pins();
+    return kinsOpsInverse(ops(), &rt_params, &plan_scratch, pos, joint, iflags, fflags);
+}
+
 int kinematicsWorkFrame(const double *joint,
                         PmRotationMatrix *rot,
                         const KINEMATICS_FORWARD_FLAGS *fflags)
@@ -175,6 +192,7 @@ int kinsSingleDescribe(const kins_module_info *m, kins_module_info *info)
 EXPORT_SYMBOL(kinematicsType);
 EXPORT_SYMBOL(kinematicsForward);
 EXPORT_SYMBOL(kinematicsInverse);
+EXPORT_SYMBOL(kinematicsInversePlan);
 EXPORT_SYMBOL(kinematicsWorkFrame);
 EXPORT_SYMBOL(kinematicsToolFrame);
 EXPORT_SYMBOL(kinematicsJacobian);

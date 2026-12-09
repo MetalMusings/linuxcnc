@@ -326,6 +326,16 @@ extern int kinematicsJacobian(const double *joint,
                               double jac[EMCMOT_MAX_JOINTS][EMCMOT_MAX_AXIS],
                               const KINEMATICS_INVERSE_FLAGS *iflags);
 
+/* The inverse for a planner asking ahead of motion, at points motion will
+   not run yet: on its own scratch, so it leaves the seeds motion's own
+   calls carry alone, and writing no pins. Modules built on kins_single or
+   switchkins provide it; a planner must not call kinematicsInverse
+   instead, and bounds no joints where this is missing. */
+extern int kinematicsInversePlan(const EmcPose *world,
+                                 double *joint,
+                                 const KINEMATICS_INVERSE_FLAGS *iflags,
+                                 KINEMATICS_FORWARD_FLAGS *fflags);
+
 extern int kinematicsSwitchable(void);
 extern int kinematicsSwitch(int switchkins_type);
 
