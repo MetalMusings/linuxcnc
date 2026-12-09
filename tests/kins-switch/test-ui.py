@@ -109,6 +109,7 @@ said = []
 at_switch = None
 holding = False
 strayed = [0.0] * JOINTS
+held = None
 w_reached = 0.0
 deadline = time.time() + 60
 while time.time() < deadline:
@@ -131,9 +132,15 @@ while time.time() < deadline:
         # it switch kinematics and apply a tool length in the tilted pose,
         # which moves the joints on purpose, and they can all be over
         # before the first sample that sees W back home
-        if now[5] > 1e-6:
+        # held against where the joints stand once W is well out: the poll
+        # that sees the switch can land within the few servo cycles the
+        # interpolated command still takes to reach the end of the move
+        # before it, which is the move's own tail, not a stray
+        if held is None and now[5] > 5:
+            held = now
+        if held is not None and now[5] > 1e-6:
             for j in CARRIED:
-                strayed[j] = max(strayed[j], abs(now[j] - at_switch[j]))
+                strayed[j] = max(strayed[j], abs(now[j] - held[j]))
         w_reached = max(w_reached, now[5])
         # the stretch ends with W back home: a later switch to the primary
         # and back can be over between two samples, so do not wait to see it
@@ -159,6 +166,10 @@ else:
     for j in CARRIED:
         if strayed[j] > 1e-6:
             error("joint %d moved %.6f while only W was asked for" % (j, strayed[j]))
+    if held is None:
+        error("no sample saw W out on its stroke")
+    elif max(abs(held[j] - at_switch[j]) for j in CARRIED) > 1e-3:
+        error("the joints were not where the switch found them when W ran")
     if abs(w_reached - 10) > 1e-3:
         error("W reached %.6f, not the 10 the program asks for" % w_reached)
     print("W ran to %.4f, the other joints held to %.2e"
