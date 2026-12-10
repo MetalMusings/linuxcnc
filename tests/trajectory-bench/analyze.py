@@ -9,6 +9,7 @@ import math
 import sys
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 
 def load_samples(path):
@@ -23,9 +24,13 @@ def load_samples(path):
     return np.array(rows) / 1000.0
 
 
-def path_deviation(pos, ref):
+def path_deviation(pos, ref, near=0.0):
     """Largest distance from a sample to the programmed polyline, walking
-    along the polyline as the samples move along it."""
+    along the polyline as the samples move along it. A sample further
+    than near from the segments about the walk is looked up along the
+    whole polyline, and the walk goes on from there: on a path that
+    passes the same place again the walk can take a later pass and lose
+    the one the samples are on."""
     a = ref[:-1]
     b = ref[1:]
     ab = b - a
@@ -44,6 +49,15 @@ def path_deviation(pos, ref):
         m = int(np.argmin(d2))
         i = lo + m
         dist = math.sqrt(d2[m])
+        if dist > near:
+            ap = p - a
+            t = np.clip((ap * ab).sum(axis=1) / ab2, 0.0, 1.0)
+            d = ap - t[:, None] * ab
+            d2 = (d * d).sum(axis=1)
+            m = int(np.argmin(d2))
+            if d2[m] < dist * dist:
+                i = m
+                dist = math.sqrt(d2[m])
         if dist > worst:
             worst = dist
             worst_at = k
@@ -54,15 +68,23 @@ def path_reach(pos, ref):
     """Largest distance from a point of the programmed polyline to the
     path the samples trace: the other half of the deviation, which
     catches a blend that turns short of a corner. Every sampled segment
-    is searched, since a path may pass the same place more than once."""
+    is searched, since a path may pass the same place more than once:
+    those near the point, as a segment within d of it has an end within
+    d plus half the longest segment."""
     a = pos[:-1]
     ab = pos[1:] - a
     ab2 = np.maximum((ab * ab).sum(axis=1), 1e-30)
+    half = 0.5 * math.sqrt(float(ab2.max())) + 1e-9
+    tree = cKDTree(pos)
+    dn, _ = tree.query(ref)
     worst = 0.0
-    for p in ref:
-        ap = p - a
-        t = np.clip((ap * ab).sum(axis=1) / ab2, 0.0, 1.0)
-        d = ap - t[:, None] * ab
+    for p, r in zip(ref, dn):
+        near = np.array(tree.query_ball_point(p, r + half), dtype=int)
+        k = np.unique(np.concatenate((near, near - 1)))
+        k = k[(k >= 0) & (k < len(a))]
+        ap = p - a[k]
+        t = np.clip((ap * ab[k]).sum(axis=1) / ab2[k], 0.0, 1.0)
+        d = ap - t[:, None] * ab[k]
         worst = max(worst, math.sqrt(float((d * d).sum(axis=1).min())))
     return worst
 
@@ -82,7 +104,7 @@ def analyze(samples, refjson, dt, vmax, amax, jmax):
     v = np.diff(seg, axis=0) / dt
     a = np.diff(v, axis=0) / dt
     j = np.diff(a, axis=0) / dt
-    dev, dev_at = path_deviation(seg[::1], refp)
+    dev, dev_at = path_deviation(seg[::1], refp, 0.5 * ref["tol"])
     reach = path_reach(seg, refp)
     end_err = float(np.abs(pos[-1] - refp[-1]).max())
     vtan = np.sqrt((v * v).sum(axis=1))

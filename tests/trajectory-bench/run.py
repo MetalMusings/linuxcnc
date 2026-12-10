@@ -62,7 +62,7 @@ def run_one(planner, prog, work, override, events=""):
     env["BENCH_EVENTS"] = events
     with open(os.path.join(d, "log.txt"), "w") as log:
         rc = subprocess.call(["linuxcnc", "bench.ini"], cwd=d, env=env,
-                             stdout=log, stderr=subprocess.STDOUT, timeout=900)
+                             stdout=log, stderr=subprocess.STDOUT, timeout=4000)
     if rc != 0 or not os.path.exists(out):
         return {"error": "linuxcnc exit %d, see %s" % (rc, d)}
     try:

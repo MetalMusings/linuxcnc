@@ -169,6 +169,25 @@ def feed_per_rev():
     p.write()
 
 
+def from_ngc(name, tol):
+    """The path of a program kept as written, not generated: G0 and G1
+    with X, Y and Z words in absolute mm, which is all these hold."""
+    pos = [0.0, 0.0, 0.0]
+    path = [list(pos)]
+    with open(os.path.join(OUT, name + ".ngc")) as f:
+        for line in f:
+            w = line.split("(")[0].upper().split()
+            if not w or w[0] not in ("G0", "G1"):
+                continue
+            for word in w[1:]:
+                if word[0] in "XYZ":
+                    pos["XYZ".index(word[0])] = float(word[1:])
+            if path[-1] != pos:
+                path.append(list(pos))
+    with open(os.path.join(OUT, name + ".json"), "w") as f:
+        json.dump({"tol": tol, "path": path}, f)
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     square()
@@ -181,6 +200,10 @@ def main():
     exact_stop()
     rapids()
     feed_per_rev()
+    # trochoidal clearing as a CAM writes it: 17900 lines of 0.5-1 mm
+    from_ngc("adaptive", 0.05)
+    # tpnext's planner load test: 800 lines in a 0.022 mm zigzag
+    from_ngc("tpnext_planner_load", 0.05)
 
 
 if __name__ == "__main__":

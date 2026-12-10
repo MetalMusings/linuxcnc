@@ -30,11 +30,20 @@ finished are dropped.
 -t sets the servo period in microseconds (default 1000); the limits are
 checked from samples at that period.
 
+Besides the generated programs, adaptive.ngc (trochoidal clearing as a
+CAM writes it, 17900 lines of 0.5-1 mm, 6 to 22 minutes) and
+tpnext_planner_load.ngc (tpnext's planner load test, 800 lines in a
+0.022 mm zigzag) are kept as written; gen_programs.py writes their paths
+from them. Leave adaptive out for a quick run: -g lists the programs.
+The longest controller and command handler cycles of each run, planner
+included, are in samples.txt.tmax in its work directory, in seconds.
+
 Planners are defined in run.py: tp0 and tp1 are tpmod with PLANNER_TYPE 0
 and 1, sc is scurvemod. Limits are 200 mm/s, 2000 mm/s^2 and 50000 mm/s^3 on every axis.
 
 Columns: motion time, and the largest |v|, |a| and |j| of any axis as a
 share of its limit; j99.9 is the 99.9th percentile of the jerk, which
 tells single cycle spikes from a profile that runs over; dev is the
-largest distance from the programmed path. Derivatives are backward
+largest distance from the programmed path, both ways: from each
+sample to the path and from each point of the path to the samples. Derivatives are backward
 differences of positions sampled in micrometres to six decimals.

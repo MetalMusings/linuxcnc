@@ -59,6 +59,9 @@ c.feedrate(override)
 c.program_open(ngc)
 time.sleep(0.2)
 
+# the cycles of the run only, not those of the start up
+for fn in ("controller", "command-handler"):
+    subprocess.run(["halcmd", "setp", "motion-%s.tmax" % fn, "0"], capture_output=True)
 sampler = subprocess.Popen(["halsampler"], stdout=open(out, "w"))
 time.sleep(0.2)
 c.auto(linuxcnc.AUTO_RUN, 0)
@@ -107,7 +110,7 @@ for at, what, args in events:
     else:
         fail("unknown event " + what)
 ok = wait(lambda: s.interp_state == linuxcnc.INTERP_IDLE and s.queue == 0
-          and s.inpos, 600.0)
+          and s.inpos, 3600.0)
 time.sleep(0.3)
 # the longest motion controller and command handler cycles, planner included
 tmax = " ".join(subprocess.run(["halcmd", "getp", "motion-%s.tmax" % f],
