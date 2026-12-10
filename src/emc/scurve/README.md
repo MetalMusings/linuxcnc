@@ -269,14 +269,40 @@ runs random tests of the profiles and a simulation of whole programs with
 override changes and pauses, running back and forwards again, threads,
 rigid taps against a simulated spindle, joint interpolated moves and the
 joints of a skewed and a polar kinematics (and a long line past the pole
-of the polar one, split where the joints let it run faster), checking
+of the polar one, split where the joints let it run faster, and lines
+that zigzag within the tolerance, run at the feed), checking
 the axis (and joint)
 motion by differences of positions against the limits. On a running
 LinuxCNC:
 
     tests/trajectory-bench/run.py -p tp0,tp1,sc
 
-compares the planners on the same programs (see its README). The
+compares the planners on the same programs (see its README). On this
+machine (December 2026, 1 ms servo period, 200 mm/s, 2000 mm/s^2 and
+50000 mm/s^3 per axis), with tpnext (grandixximo's tpnext-ma, 9ccf9ba3a)
+run as `TPMOD = tpnextmod` from its own tree; time in seconds, x where
+the jerk limit or the tolerance is broken:
+
+| program             | scurve | tpnext | tp0     | tp1      |
+|---------------------|--------|--------|---------|----------|
+| adaptive            | 671.70 | 734.78 | 364.86x | 1327.57x |
+| tpnext_planner_load | 22.040 | 22.044 | 21.839x | 24.569x  |
+| arcs                | 2.151  | 2.132  | 1.988x  | 5.400x   |
+| circle_chords       | 1.833  | 2.855  | 1.602x  | 4.758x   |
+| exact_stop          | 0.862  | 0.870  | 0.480x  | 0.959x   |
+| feed_per_rev        | 3.564  | 3.542  | 3.464x  | 4.183x   |
+| fine_spiral         | 3.066  | 4.962  | 2.752x  | 8.105x   |
+| helix               | 5.686  | 5.712  | 5.573x  | 11.801   |
+| long_line           | 4.280  | 4.299  | 4.200x  | 4.282x   |
+| rapids              | 2.576  | 2.576  | 2.407x  | 2.854x   |
+| square              | 2.360  | 2.360  | 2.192x  | 2.635x   |
+| zigzag              | 5.430  | 5.451  | 3.455x  | 8.685x   |
+
+tp0 runs 20 to 50 times over the jerk limit, tp1 up to 1.5 times. The
+longest command handler cycle (samples.txt.tmax) on the other programs
+was 11-39 us for scurve, 45-52 us for tpnext (once 204 us, on helix) and
+7-23 us for tp0 and tp1; on adaptive 59, 74, 40 and 38 us. Single
+maxima of one run each, on a machine with some 25 us of latency. The
 LinuxCNC test tests/motion/scurve-io checks at-speed waits, the
 synchronized outputs and a locking indexer with this planner;
 tests/motion/spindle-sync-scurve,
