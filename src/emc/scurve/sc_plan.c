@@ -1183,7 +1183,9 @@ static double rampTime(double v0, double vt, double A, double J, double *d)
  * reckoned from the speed the moves allow next to the corner (no more than
  * they reach from rest over half their length) over the same stretch of
  * path: down to the blend's speed, through it, and up again, against down
- * to rest and up again.
+ * to rest and up again. A corner with a move that follows the spindle is
+ * always blended: the spindle turns on through a stop, and the motion
+ * would have to catch up with it after.
  */
 /* the feed asked for at a corner; the caps leave room for the override */
 static double cornerFeed(sc_move const *pm, sc_move const *m)
@@ -1227,7 +1229,11 @@ static int blendPays(sc_move const *pm, sc_move const *m, double h)
     double kr = mn(kinsShare(&pm->in), kinsShare(&m->in));
     double tb, A, J, A2, J2, V, d0, db;
     double F = cornerFeed(pm, m);
-    double vb = blendCap(pm, m, h, &tb);
+    double vb;
+    if (pm->in.sync != TC_SYNC_NONE || m->in.sync != TC_SYNC_NONE) {
+        return 1;
+    }
+    vb = blendCap(pm, m, h, &tb);
     if (!(vb > 0.0)) {
         return 0;
     }

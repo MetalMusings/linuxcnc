@@ -814,7 +814,10 @@ static void testThreadIntoTaper(void)
  * corner holds the motion back, and the taper, which allows more, has to
  * catch up with the spindle again. A plan made under the blend's speed
  * bound went on at that speed through the taper, the spindle being right
- * where it had been expected, and the taper fell behind by millimetres. */
+ * where it had been expected, and the taper fell behind by millimetres.
+ * Nor may the motion stop at the corner, where the spindle turns on: a
+ * stop judged quicker than the blend (blendPays) left a ring in the thread
+ * and, with a real spindle's ripple, up to 8 mm to catch up after. */
 static void testThreadCatchUp(void)
 {
     static const double cs[][3] = {
@@ -832,7 +835,7 @@ static void testThreadCatchUp(void)
         lim l;
         long c;
         int done = 0, nref = 0;
-        double ref = 0.0, dev = 0.0, pitch = cs[k][1];
+        double ref = 0.0, dev = 0.0, pitch = cs[k][1], vcorner = 1e9;
         memset(&p0, 0, sizeof(p0));
         p0.tran.z = 10;
         top = bot = bot2 = out3 = p0;
@@ -887,6 +890,9 @@ static void testThreadCatchUp(void)
              * same through the thread and the taper when they follow it;
              * the spindle counts on from its index without a reset */
             double x = out.pos.tran.x, z = out.pos.tran.z;
+            if ((out.id == 2 && z < -23) || (out.id == 3 && hypot(x, z + 25) < 2)) {
+                vcorner = fmin(vcorner, out.v);
+            }
             if (out.id == 2 && z < -10 && z > -20) {
                 ref += (-5 - z) - sp.pos * pitch;
                 nref++;
@@ -901,6 +907,8 @@ static void testThreadCatchUp(void)
                 "thread catching up in a taper (%g rev/s, pitch %g): off the thread's phase by %.4f, "
                 "v %.4f a %.4f j %.4f%s", cs[k][0], pitch, dev, l.rv, l.ra, l.rj,
                 done ? "" : ", did not finish");
+        CHECK(vcorner > 1.0, "thread into a taper (%g rev/s, pitch %g): %.4f mm/s at the corner",
+                cs[k][0], pitch, vcorner);
     }
 }
 
