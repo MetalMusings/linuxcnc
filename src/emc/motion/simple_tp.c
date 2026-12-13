@@ -162,7 +162,7 @@ void simple_scurve_tp_update(simple_tp_t *tp, double period){
             double move = sc_distance(T, curr_vel, curr_acc, tp->curr_jerk);
             double error = fabs(pos_err) - decLen;
 
-            if (error > 0 && (error < tp->last_move_length * dir && error > move * dir))
+            if (error > tiny_dp && Vc * dir > 0.0 && (error < tp->last_move_length * dir && error > move * dir))
             {   
                 tp->curr_acc = curr_acc;
                 tp->curr_vel = curr_vel;
@@ -194,7 +194,7 @@ void simple_scurve_tp_update(simple_tp_t *tp, double period){
             nextSpeed(Vc, Ac, period, Vm * dir , Am, tp->max_jerk, &vel_req, &acc_req, &tp->curr_jerk);
             double move = sc_distance(T, curr_vel, curr_acc, tp->curr_jerk);
             double error = fabs(pos_err) - decLen;
-            if (error > 0 && (error < tp->last_move_length * dir && error > move * dir))
+            if (error > tiny_dp && Vc * dir > 0.0 && (error < tp->last_move_length * dir && error > move * dir))
             {
                 tp->curr_acc = curr_acc;
                 tp->curr_vel = curr_vel;
