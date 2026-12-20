@@ -308,7 +308,7 @@ These pins provide geometric intent and interpreter state for the segment of mot
 ==== Interpreter Geometric Pins
 
 * `motion.interp.heading` (real, out) +
-  The XY plane heading of the current linear move in degrees. Measured counter-clockwise from the machine +X axis (0 to 360), so a rotated coordinate system (G10 L2 R) is included. This could be used to control a tangential knife.
+  The direction of travel in the active plane in degrees (0 to 360), from the trajectory planner's path in machine coordinates, so offsets, a rotated coordinate system (G10 L2 R), cutter compensation and blends are included. It follows arcs and blended corners, and at a stop it already shows the direction of the next move. G17: counter-clockwise from +X towards +Y. G18: from +Z towards +X. G19: from +Y towards +Z. With no motion in the plane (a plunge, a rotary-only move) the last heading is kept. This could be used to control a tangential knife.
 
 * `motion.interp.arc-radius` (real, out) +
   The radius of the current circular move in machine units. This value is 0.0 during linear moves. This could be used to modify plasma cutting parameters based on the arc radius and when hole cutting.
@@ -323,7 +323,7 @@ These pins provide geometric intent and interpreter state for the segment of mot
   The absolute Y-coordinate of the center point for the current arc if in XZ or YZ plane.
 
 * `motion.interp.normal-heading` (real, out) +
-  the heading from the current point back to the arc centre for the current arc.
+  The heading 90 degrees from `motion.interp.heading` on the side the path turns to, so it points from the current point to the centre of an arc or a blend, in the same plane and angle convention. On a straight move it keeps its last value.
   
  * `motion.interp.iscircle` (bool, out) +
   True if the current arc is a full circle and not a helix.

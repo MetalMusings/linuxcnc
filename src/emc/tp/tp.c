@@ -4063,6 +4063,20 @@ STATIC int tpDoParabolicBlending(TP_STRUCT * const tp, TC_STRUCT * const tc,
         tpToggleDIOs(nexttc);
         tpUpdateMovementStatus(tp, nexttc);
     }
+
+    // Both segments move during a parabolic blend: the direction of travel
+    // is that of the sum of their velocities
+    PmCartesian dir_this, dir_next;
+    if (tcGetCurrentTangentUnitVector(tc, &dir_this) == 0
+            && tcGetCurrentTangentUnitVector(nexttc, &dir_next) == 0) {
+        PmCartesian dir;
+        pmCartScalMultEq(&dir_this, tc->currentvel);
+        pmCartScalMultEq(&dir_next, nexttc->currentvel);
+        pmCartCartAdd(&dir_this, &dir_next, &dir);
+        if (pmCartUnitEq(&dir) == PM_OK) {
+            emcmotStatus->current_dir = dir;
+        }
+    }
 #ifdef TP_SHOW_BLENDS
     // hack to show blends in axis
     tp->motionType = 0;

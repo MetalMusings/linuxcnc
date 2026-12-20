@@ -22,5 +22,18 @@ G3 X50 Y75 I25 J0 F5000
 G92.1                    ; Clear the offsets again
 G54
 G10 L2 P2 X0 Y0 R0
+G17 G0 X50 Y50 Z0        ; Start of the XZ and YZ planes
+G18                      ; XZ plane: heading is atan2(x, z)
+G0 X75                   ; Rapid move to start point (center X50 Z0 + radius 25)
+G2 X75 Z0 I-25 K0 F5000  ; Clockwise circle
+G1 X50 Z25 F5000         ; Feed move, blended into from the circle
+G3 X50 Z25 I0 K-25 F5000 ; Counter clockwise circle
+G19                      ; YZ plane: heading is atan2(z, y)
+G0 Z0                    ; Rapid move to start point (center Y50 Z0 + radius 25)
+G0 Y75
+G2 Y75 Z0 J-25 K0 F5000  ; Clockwise circle
+G1 Y50 Z25 F5000         ; Feed move, blended into from the circle
+G3 Y50 Z25 J0 K-25 F5000 ; Counter clockwise circle
+G17
 M30
 M2

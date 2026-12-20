@@ -8,6 +8,7 @@ import time
 import sys
 import os
 import math
+import re
 
 
 INTERPTIMEOUT = 5   # Max 5 seconds to wait for the interpreter
@@ -18,16 +19,28 @@ GCODETIMEOUT  = 120  # Max 60 seconds for the gcode file to run12
 #
 # Fields: line-number, motion-type, feedrate, arc-radius, arc-center-x,
 #         arc-center-y, arc-center-z, heading, normal-heading, iscircle,
-#         x-pos-fb, y-pos-fb
+#         x-pos-cmd, y-pos-cmd, z-pos-cmd
 #
-# A blended corner (G64) makes the tool turn while the heading pin still
-# shows the heading of one segment, and a few samples after a segment change
-# do not match either. A check therefore fails only when it misses on more
-# than MAXMISSES samples in a row.
-MAXMISSES = 20
+# The heading comes from the trajectory planner's tangent and must match the
+# direction of travel on every sample. The chord between two samples has the
+# direction halfway between them, so it is compared with the mean of the two
+# headings; where the heading changes at a stop (it turns to the next segment
+# before that starts moving), the chord is that of the second one. A single
+# sample may miss where the path turns fast.
+#
+# The normal must be 90 degrees from the heading on the side the path turns
+# to, on arcs and in blends, checked like the heading.
+#
+# The arc checks use the tag's radius and centre, which stay those of the
+# programmed arc in a blend that leaves the circle, and are a few samples out
+# of step at a segment change. They fail only on more than ARC_MAXMISSES
+# samples in a row. They are made in G17 only: in G18 the tag's centre has X
+# and Z swapped.
+HEADING_MAXMISSES = 1
+ARC_MAXMISSES = 20
 RADIUS_TOL = 0.001    # machine units
 ANGLE_TOL = 0.001     # degrees, for values computed from the same position
-TRAVEL_TOL = 0.5      # degrees, heading against the direction of travel
+TRAVEL_TOL = 0.01     # degrees, heading against the direction of travel
 
 nsamples = 0
 lastsample = None
@@ -38,23 +51,35 @@ def angle_diff(a, b):
     d = abs(a - b) % 360
     return 360 - d if d > 180 else d
 
-def check(name, ok, message):
+def check(name, ok, message, maxmisses=ARC_MAXMISSES):
     """Count a miss of check name; return False once it misses too often."""
     if ok:
         misses[name] = 0
         return True
     misses[name] = misses.get(name, 0) + 1
-    if misses[name] == MAXMISSES + 1:
-        print("FAIL {} for more than {} samples: {}".format(name, MAXMISSES, message))
+    if misses[name] == maxmisses + 1:
+        print("FAIL {} for more than {} samples: {}".format(name, maxmisses, message))
         return False
     return True
 
+# The axes of the heading in each plane: (horizontal, vertical) sample index
+PLANE_AXES = {17: (10, 11), 18: (12, 10), 19: (11, 12)}
+planes = {}   # ngc line number -> active plane (17, 18 or 19)
+
+def read_planes(ngcfile):
+    """The active plane on each line of the program."""
+    plane = 17
+    with open(ngcfile) as f:
+        for number, line in enumerate(f, 1):
+            for word in re.findall(r"G\s*(1[789])(?![0-9.])", line.split(";")[0].upper()):
+                plane = int(word)
+            planes[number] = plane
+
 def check_arc(sample):
-    """Radius, normal and tangent of a G2/G3 against the position."""
-    motion_type = sample[1]
+    """Radius and normal of a G17 G2/G3 against the position."""
     expected_radius = sample[3]
     cx, cy = sample[4], sample[5]
-    heading, normal_heading = sample[7], sample[8]
+    normal_heading = sample[8]
     x, y = sample[10], sample[11]
 
     ok = True
@@ -66,23 +91,35 @@ def check_arc(sample):
     angle_to_center = math.degrees(math.atan2(cy - y, cx - x))
     ok &= check("normal", angle_diff(angle_to_center, normal_heading) <= ANGLE_TOL,
                 "expected {:.4f}, got {:.4f}".format(angle_to_center, normal_heading))
-
-    # G2: heading is normal + 90, G3: heading is normal - 90
-    tangent = normal_heading + (90 if motion_type == 20 else -90)
-    ok &= check("tangent", angle_diff(tangent, heading) <= ANGLE_TOL,
-                "G{} heading {:.4f}, normal {:.4f}".format(motion_type // 10, heading, normal_heading))
     return ok
+
+def check_side(sample1, sample2):
+    """The normal is 90 degrees from the heading, on the side the path turns to."""
+    turn = (sample2[7] - sample1[7] + 180) % 360 - 180
+    if abs(turn) < 1e-6 or abs(turn) > 90:
+        return True  # not turning, or a new segment at a stop
+    expected = sample2[7] + (90 if turn > 0 else -90)
+    return check("side", angle_diff(expected, sample2[8]) <= ANGLE_TOL,
+                 "line {} G{}: heading {:.4f}, turn {:.4f}, normal {:.4f}".format(
+                     sample2[0], sample2[1] // 10, sample2[7], turn, sample2[8]),
+                 HEADING_MAXMISSES)
 
 def check_travel(sample1, sample2):
     """The heading against the direction between two positions."""
-    dx = sample2[10] - sample1[10]
-    dy = sample2[11] - sample1[11]
-    if math.hypot(dx, dy) < 1e-9:
-        return True  # no movement, no direction
-    travel = math.degrees(math.atan2(dy, dx))
-    return check("heading", angle_diff(travel, sample2[7]) <= TRAVEL_TOL,
+    ih, iv = PLANE_AXES[planes.get(sample2[0], 17)]
+    dh = sample2[ih] - sample1[ih]
+    dv = sample2[iv] - sample1[iv]
+    if math.hypot(dh, dv) < 1e-9:
+        return True  # no movement in the plane, no direction
+    travel = math.degrees(math.atan2(dv, dh))
+    h1, h2 = math.radians(sample1[7]), math.radians(sample2[7])
+    mean = math.degrees(math.atan2(math.sin(h1) + math.sin(h2),
+                                   math.cos(h1) + math.cos(h2)))
+    error = min(angle_diff(travel, mean), angle_diff(travel, sample2[7]))
+    return check("heading", error <= TRAVEL_TOL,
                  "line {} G{}: heading {:.4f}, travel {:.4f}".format(
-                     sample2[0], sample2[1] // 10, sample2[7], travel))
+                     sample2[0], sample2[1] // 10, sample2[7], travel),
+                 HEADING_MAXMISSES)
 
 def parse_sample(sample):
     """Check one sample against the one before it. Return False on failure."""
@@ -90,10 +127,12 @@ def parse_sample(sample):
     if sample[1] not in (0, 10, 20, 30):
         return True
     ok = True
-    if sample[1] in (20, 30):
+    if sample[1] in (20, 30) and planes.get(sample[0], 17) == 17:
         ok &= check_arc(sample)
     if lastsample is not None:
         ok &= check_travel(lastsample, sample)
+        if lastsample[0] == sample[0]:
+            ok &= check_side(lastsample, sample)
     return ok
 
 #
@@ -129,12 +168,13 @@ if not ngcfile:
 if not os.path.exists(ngcfile):
     print("NGC-file '{}' does not exist".format(ngcfile))
     sys.exit(1)
+read_planes(ngcfile)
 
 #
 # Setup a hal component and connect to the sampler stream
 #
 h = hal.component("python-ui")
-sampler = hal.stream(h, hal.sampler_base, "ssfffffffbff")
+sampler = hal.stream(h, hal.sampler_base, "ssfffffffbfff")
 h.ready()
 
 #
