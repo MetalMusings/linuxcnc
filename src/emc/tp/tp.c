@@ -2356,6 +2356,13 @@ int tpAddCircle(TP_STRUCT * const tp,
 
     if (res_init) return res_init;
 
+    // A whole number of turns that ends where it started: a hole
+    double helix_length;
+    pmCartMag(&tc.coords.circle.xyz.rHelix, &helix_length);
+    tc.full_circle = tc.coords.circle.xyz.angle >= 2.0 * PM_PI - 1e-9
+        && helix_length < TP_POS_EPSILON
+        && fabs(tc.coords.circle.xyz.spiral) < TP_POS_EPSILON;
+
     // Update tc target with existing circular segment
     tc.target = pmCircle9Target(&tc.coords.circle);
     if (tc.target < TP_POS_EPSILON) {
@@ -3426,6 +3433,11 @@ STATIC int tpUpdateMovementStatus(TP_STRUCT * const tp, TC_STRUCT const * const 
         emcmotStatus->current_dir.x = 0;
         emcmotStatus->current_dir.y = 0;
         emcmotStatus->current_dir.z = 0;
+        emcmotStatus->current_center.x = 0;
+        emcmotStatus->current_center.y = 0;
+        emcmotStatus->current_center.z = 0;
+        emcmotStatus->current_radius = 0;
+        emcmotStatus->current_is_circle = 0;
 
         emcPoseZero(&emcmotStatus->dtg);
 
@@ -3445,6 +3457,9 @@ STATIC int tpUpdateMovementStatus(TP_STRUCT * const tp, TC_STRUCT const * const 
     emcmotStatus->enables_queued = tc->enables;
     // report our line number to the guis
     tp->execId = tc->id;
+    // and the modal state of the same segment, so that the state tag, the
+    // line number and the direction and curvature below agree
+    tp->execTag = tc->tag;
     emcmotStatus->requested_vel = tc->reqvel;
     emcmotStatus->current_vel = tc->currentvel;
 
@@ -3462,6 +3477,10 @@ STATIC int tpUpdateMovementStatus(TP_STRUCT * const tp, TC_STRUCT const * const 
         emcmotStatus->current_dir.y = 0;
         emcmotStatus->current_dir.z = 0;
     }
+
+    // Curvature of the path at the current point, for the arc pins
+    tcGetCurrentCurvature(tc, &emcmotStatus->current_center, &emcmotStatus->current_radius);
+    emcmotStatus->current_is_circle = tc->full_circle;
 
     emcPoseSub(&tc_pos, &tp->currentPos, &emcmotStatus->dtg);
     return TP_ERR_OK;
@@ -4062,6 +4081,20 @@ STATIC int tpDoParabolicBlending(TP_STRUCT * const tp, TC_STRUCT * const tc,
     } else {
         tpToggleDIOs(nexttc);
         tpUpdateMovementStatus(tp, nexttc);
+    }
+
+    // Both segments move during a parabolic blend: the direction of travel
+    // is that of the sum of their velocities
+    PmCartesian dir_this, dir_next;
+    if (tcGetCurrentTangentUnitVector(tc, &dir_this) == 0
+            && tcGetCurrentTangentUnitVector(nexttc, &dir_next) == 0) {
+        PmCartesian dir;
+        pmCartScalMultEq(&dir_this, tc->currentvel);
+        pmCartScalMultEq(&dir_next, nexttc->currentvel);
+        pmCartCartAdd(&dir_this, &dir_next, &dir);
+        if (pmCartUnitEq(&dir) == PM_OK) {
+            emcmotStatus->current_dir = dir;
+        }
     }
 #ifdef TP_SHOW_BLENDS
     // hack to show blends in axis
