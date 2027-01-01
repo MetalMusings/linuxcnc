@@ -17,6 +17,10 @@ void release_update(double *pcmd_p[]);
 void release_hold_at_fb(emcmot_joint_t *joint);
 void release_after_pos_cmds(double *pcmd_p[]);
 
+/* for the homing module (homeMotFunctions) */
+void release_by_homing(int joint_num, int on);
+int release_state(int joint_num);
+
 #ifdef __cplusplus
 }
 #endif

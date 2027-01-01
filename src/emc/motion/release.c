@@ -44,6 +44,7 @@
 static unsigned released_mask;   /* released (EMCMOT_JOINT_RELEASED_BIT), until taken back */
 static unsigned take_back_mask;  /* released, request dropped: to be taken back */
 static unsigned refused_mask;    /* refused until the request drops */
+static unsigned homing_mask;     /* requested by the homing module */
 
 static unsigned released_axes;   /* axes of the released joints (joint_axes) */
 static double axis_ref[EMCMOT_MAX_AXIS];
@@ -258,14 +259,15 @@ static int partner_of(unsigned mask)
     return -1;
 }
 
-/* Reported, and nonzero, if the joint cannot be released */
+/* Reported, and nonzero, if the joint cannot be released.  A joint that
+   homes may be released by its homing only. */
 static int cannot_release(int joint_num)
 {
     if (IS_EXTRA_JOINT(joint_num)) {
         reportError(_("Can't release joint %d: it is not a kinematics joint."), joint_num);
     } else if (!GET_JOINT_ACTIVE_FLAG(&joints[joint_num])) {
         reportError(_("Can't release joint %d: it is not active."), joint_num);
-    } else if (get_homing(joint_num)) {
+    } else if (get_homing(joint_num) && !(homing_mask & (1u << joint_num))) {
         reportError(_("Can't release joint %d: it is homing."), joint_num);
     } else if (!kinematicsJacobian) {
         reportError(_("Can't release joint %d: the kinematics module has no kinematicsJacobian()."),
@@ -359,7 +361,8 @@ void release_update(double *pcmd_p[])
 
     for (joint_num = 0; joint_num < ALL_JOINTS; joint_num++) {
         unsigned bit = 1u << joint_num;
-        int req = hal_get_bool(emcmot_hal_data->joint[joint_num].release);
+        int req = hal_get_bool(emcmot_hal_data->joint[joint_num].release)
+                  || (homing_mask & bit);
         if (!req) {
             refused_mask &= ~bit;
         }
@@ -426,6 +429,32 @@ void release_update(double *pcmd_p[])
                          (released_mask >> joint_num) & 1u);
         }
     }
+}
+
+/* The homing module releases a joint that its drive homes, and takes it
+   back when the drive is done */
+void release_by_homing(int joint_num, int on)
+{
+    if (joint_num < 0 || joint_num >= EMCMOT_MAX_JOINTS) {
+        return;
+    }
+    if (on) {
+        homing_mask |= 1u << joint_num;
+    } else {
+        homing_mask &= ~(1u << joint_num);
+    }
+}
+
+/* 1 released, -1 refused until the request drops, 0 neither */
+int release_state(int joint_num)
+{
+    if (joint_num < 0 || joint_num >= EMCMOT_MAX_JOINTS) {
+        return 0;
+    }
+    if (released_mask & (1u << joint_num)) {
+        return 1;
+    }
+    return (refused_mask & (1u << joint_num)) ? -1 : 0;
 }
 
 /* in get_pos_cmds, after the planners: the released joints stay at their

@@ -208,9 +208,10 @@ int homing_init(int id, double servo_period, int n_joints,
     return mkp(id, n_joints);
 }
 
-void homeMotFunctions(void (*pSet)(int,int), int (*pGet)(int))
+void homeMotFunctions(void (*pSet)(int,int), int (*pGet)(int),
+                      void (*pSetRelease)(int,int), int (*pGetRelease)(int))
 {
-    (void)pSet; (void)pGet;
+    (void)pSet; (void)pGet; (void)pSetRelease; (void)pGetRelease;
 }
 
 bool get_allhomed(void)

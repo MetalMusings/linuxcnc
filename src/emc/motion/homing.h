@@ -123,9 +123,14 @@ bool get_homing_at_index_search_wait(int jno);
 // motmod provided ptrs for functions called by homing:
 // Called once by motmod before homing_init() to hand the homing
 // module the rotary unlock/lock callbacks, so the module can unlock
-// rotaries without including motion internals.
+// rotaries without including motion internals, and the release
+// callbacks: pSetJointRelease(jno, on) requests motion to release
+// joint jno or to take it back; pGetJointRelease(jno) is 1 while it is
+// released, -1 when the release was refused, else 0.
 void homeMotFunctions(void(*pSetRotaryUnlock)(int,int)
                      ,int( *pGetRotaryUnlock)(int)
+                     ,void(*pSetJointRelease)(int,int)
+                     ,int( *pGetJointRelease)(int)
                      );
 
 #endif /* HOMING_H */

@@ -22,6 +22,7 @@
 #include "motion_struct.h"
 #include "mot_priv.h"
 #include "homing.h"
+#include "release.h"          /* release_by_homing(), release_state() */
 #include "axis.h"
 
 // Mark strings for translation, but defer translation to userspace
@@ -282,6 +283,8 @@ int count_names(char *names[], int max_length)
 static int module_intfc() {
     homeMotFunctions(emcmotSetRotaryUnlock
                     ,emcmotGetRotaryIsUnlocked
+                    ,release_by_homing
+                    ,release_state
                     );
 
     tpMotFunctions(emcmotDioWrite

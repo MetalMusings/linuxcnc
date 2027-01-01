@@ -33,13 +33,19 @@ static int extra_joints;   // motmod num_extrajoints
 // motmod provided ptrs for functions called by homing:
 static void(*SetRotaryUnlock)(int,int);
 static int (*GetRotaryIsUnlocked)(int);
+static void(*SetJointRelease)(int,int);
+static int (*GetJointRelease)(int);
 
 void homeMotFunctions(void(*pSetRotaryUnlock)(int,int)
                      ,int (*pGetRotaryIsUnlocked)(int)
+                     ,void(*pSetJointRelease)(int,int)
+                     ,int (*pGetJointRelease)(int)
                      )
 {
     SetRotaryUnlock     = pSetRotaryUnlock;
     GetRotaryIsUnlocked = pGetRotaryIsUnlocked;
+    SetJointRelease     = pSetJointRelease;
+    GetJointRelease     = pGetJointRelease;
 }
 
 //========================================================
