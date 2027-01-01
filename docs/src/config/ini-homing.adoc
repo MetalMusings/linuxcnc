@@ -265,6 +265,43 @@ A HOME_IS_SHARED setting is silently ignored.
 [NOTE]
 A request to rehome the joint is silently ignored.
 
+[[sec:home-by-drive]]
+=== HOME_BY_DRIVE
+
+(((HOME BY DRIVE)))
+Use for a drive that homes by its own method, such as a CiA 402 drive in homing mode.
+Motion does not move the joint; it releases it (see *motion*(9), JOINT RELEASE), so that the display follows the drive and there is no following error.
+
+The homing of the joint:
+
+. Motion releases the joint and sets 'joint.N.drive-home' TRUE.
+. The drive homes ('joint.N.drive-homing' TRUE).
+  When 'joint.N.drive-homed' is TRUE after that, motion sets 'joint.N.drive-home' FALSE and takes the joint back where it stands.
+. That position is '[JOINT_n]HOME_OFFSET'.
+. The joint makes the usual final move to '[JOINT_n]HOME' at 'HOME_FINAL_VEL'.
+
+When 'joint.N.drive-home-error' is TRUE, the homing fails and the joint is taken back where it stands.
+'joint.N.drive-homed' and 'joint.N.drive-home-error' count only once the drive was seen homing ('joint.N.drive-homing' TRUE, 'joint.N.drive-homed' FALSE).
+A status left from an earlier homing therefore does not count.
+A drive that fails before it shows 'joint.N.drive-homing' leaves the homing waiting: abort it.
+'joint.N.drive-home' is an IO pin, as 'index-enable': a drive may clear it when it has homed.
+
+----
+net j0-home       joint.0.drive-home    => drive.0.home
+net j0-homing     drive.0.homing        => joint.0.drive-homing
+net j0-homed      drive.0.homed         => joint.0.drive-homed
+net j0-home-error drive.0.home-error    => joint.0.drive-home-error
+----
+
+[NOTE]
+HOME_SEARCH_VEL, HOME_LATCH_VEL, HOME_USE_INDEX, HOME_SEARCH_DIST and HOME_LATCH_DIST are not used.
+With HOME_ABSOLUTE_ENCODER, HOME_BY_DRIVE is ignored.
+
+[NOTE]
+The kinematics module must export kinematicsJacobian(), as for any release.
+Joints that are released only together, such as the two sides of a gantry, need the same HOME_SEQUENCE.
+Each drive then homes to its own switch; with a negative HOME_SEQUENCE the final moves are made together.
+
 [[sec:homing-section]]
 === HOME_SEQUENCE
 

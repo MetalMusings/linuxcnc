@@ -1327,6 +1327,10 @@ These parameters are Homing related, for a better explanation read the <<cha:hom
   At a request for homing, the current joint value is set to the `HOME_OFFSET` value.
   If the `HOME_ABSOLUTE_ENCODER` setting is 1, the machine makes the usual final move to the `HOME` value.
   If the `HOME_ABSOLUTE_ENCODER` setting is 2, no final move is made.
+* `HOME_BY_DRIVE = NO` - (bool)
+  The drive homes the joint by its own method.
+  Motion releases the joint while the drive homes, and the position where the drive stops is `HOME_OFFSET`.
+  For more information see <<sec:home-by-drive,HOME_BY_DRIVE>>.
 * `HOME_SEQUENCE =` _<n>_ - (int) Used to define the "Home All" sequence.
   _<n>_ must start at `0` or `1` or `-1`.
   Additional sequences may be specified with numbers increasing by 1 (in absolute value).

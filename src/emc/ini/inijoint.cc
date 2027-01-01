@@ -59,6 +59,7 @@ static void inline print_dbg_config(const std::string &s)
 // [JOINT_n]VOLATILE_HOME <bool>               Must re-home after estop or machine off
 // [JOINT_n]LOCKING_INDEXER <bool>
 // [JOINT_n]HOME_ABSOLUTE_ENCODER <int>
+// [JOINT_n]HOME_BY_DRIVE <bool>               The drive homes by its own method
 // [JOINT_n]HOME_SEQUENCE <int>
 // [JOINT_n]MAX_VELOCITY <real>                Maximum velocity for joint (ds/dt)
 // [JOINT_n]MAX_ACCELERATION <real>            Maximum acceleration for joint (dv/dt)
@@ -141,6 +142,7 @@ static int loadJoint(int joint, const IniFile &ini)
     bool volatile_home = ini.findBoolV("VOLATILE_HOME", jointSection, false);
     bool locking_idxer = ini.findBoolV("LOCKING_INDEXER", jointSection, false);
     int abs_encoder    = ini.findIntV("HOME_ABSOLUTE_ENCODER", jointSection, 0, 0, 2);
+    bool by_drive      = ini.findBoolV("HOME_BY_DRIVE", jointSection, false);
 
     // Sequence defaults to an unrealizable and positive sequence so that
     // joints with unspecified HOME_SEQUENCE= will not be homed in home-all
@@ -157,7 +159,8 @@ static int loadJoint(int joint, const IniFile &ini)
                                      sequence,
                                      volatile_home,
                                      locking_idxer,
-                                     abs_encoder)) {
+                                     abs_encoder,
+                                     by_drive)) {
         print_dbg_config("emcJointSetHomingParams");
         return -1;
     }

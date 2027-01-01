@@ -263,7 +263,8 @@ int emcJointSetHomingParams(int joint, double home, double offset, double home_f
 			   double search_dist, double latch_dist,
 			   int use_index, int encoder_does_not_reset,
 			   int ignore_limits, int is_shared,
-			   int sequence,int volatile_home, int locking_indexer,int absolute_encoder)
+			   int sequence,int volatile_home, int locking_indexer,int absolute_encoder,
+			   int by_drive)
 {
 #ifdef ISNAN_TRAP
     if (std::isnan(home) || std::isnan(offset) || std::isnan(home_final_vel) ||
@@ -304,6 +305,9 @@ int emcJointSetHomingParams(int joint, double home, double offset, double home_f
     }
     if (locking_indexer) {
         emcmotCommand.flags |= HOME_UNLOCK_FIRST;
+    }
+    if (by_drive) {
+        emcmotCommand.flags |= HOME_BY_DRIVE;
     }
     if (absolute_encoder) {
         switch (absolute_encoder) {

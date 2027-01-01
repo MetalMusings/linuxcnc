@@ -109,7 +109,11 @@ typedef enum {
   HOME_FINISHED,// 24
   HOME_ABORT,// 25
   HOME_RETURN_START,// 26
-  HOME_RETURN_WAIT// 27
+  HOME_RETURN_WAIT,// 27
+  HOME_DRIVE_START,// 28
+  HOME_DRIVE_RELEASE_WAIT,// 29
+  HOME_DRIVE_WAIT,// 30
+  HOME_DRIVE_TAKE_BACK_WAIT// 31
 } home_state_t;
 
 // local per-joint data (includes hal pin data)
@@ -137,6 +141,13 @@ typedef struct {
   double       move_start;           // pos_cmd when the current move began
   double       move_dist;            // its HOME_*_DIST bound, 0 = unbounded
   double       move_vel;             // speed of the current move
+  bool         drive_home;           // IO  pin: the drive is to home
+  bool         drive_home_prev;      // last value driven onto drive_home
+  bool         drive_homing;         // IN  pin
+  bool         drive_homed;          // IN  pin
+  bool         drive_home_error;     // IN  pin
+  bool         drive_running;        // drive_homing seen with drive_homed false
+  bool         drive_release;        // motion was asked to release the joint
 } home_local_data;
 
 static  home_local_data H[EMCMOT_MAX_JOINTS];
@@ -149,6 +160,10 @@ typedef struct {
     hal_bool_t index_enable; // motmod sets: request reset on index
                              //        encoder clears: index arrived
     hal_sint_t home_state;   // homing state machine state
+    hal_bool_t drive_home;   // HOME_BY_DRIVE: the drive is to home
+    hal_bool_t drive_homing; //   the drive is homing
+    hal_bool_t drive_homed;  //   the drive has homed
+    hal_bool_t drive_home_error; // the drive's homing failed
 } one_joint_home_data_t;
 
 typedef struct {
@@ -341,6 +356,14 @@ static int base_make_joint_home_pins(int id,int njoints)
                                    0, "joint.%d.home-state", jno);
         retval += hal_pin_new_bool(id, HAL_IO, &(addr->index_enable),
                                    0, "joint.%d.index-enable", jno);
+        retval += hal_pin_new_bool(id, HAL_IO, &(addr->drive_home),
+                                   0, "joint.%d.drive-home", jno);
+        retval += hal_pin_new_bool(id, HAL_IN, &(addr->drive_homing),
+                                   0, "joint.%d.drive-homing", jno);
+        retval += hal_pin_new_bool(id, HAL_IN, &(addr->drive_homed),
+                                   0, "joint.%d.drive-homed", jno);
+        retval += hal_pin_new_bool(id, HAL_IN, &(addr->drive_home_error),
+                                   0, "joint.%d.drive-home-error", jno);
     }
     return retval;
 } // base_make_joint_home_pins()
@@ -625,6 +648,9 @@ static void base_read_homing_in_pins(int njoints)
         addr = &(joint_home_data->jhd[jno]);
         H[jno].home_sw      = hal_get_bool(addr->home_sw);      // IN
         H[jno].index_enable = hal_get_bool(addr->index_enable); // IO
+        H[jno].drive_homing     = hal_get_bool(addr->drive_homing);     // IN
+        H[jno].drive_homed      = hal_get_bool(addr->drive_homed);      // IN
+        H[jno].drive_home_error = hal_get_bool(addr->drive_home_error); // IN
     }
 }
 
@@ -637,6 +663,12 @@ static void base_write_homing_out_pins(int njoints)
         hal_set_bool(addr->homing,     H[jno].homing);     // OUT
         hal_set_bool(addr->homed,      H[jno].homed);      // OUT
         hal_set_sint(addr->home_state, H[jno].home_state); // OUT
+        // drive_home is a HAL_IO pin, as index_enable: a drive may clear
+        // it when it has homed.  Drive it only on our own edges.
+        if (H[jno].drive_home != H[jno].drive_home_prev) {
+            hal_set_bool(addr->drive_home, H[jno].drive_home);
+        }
+        H[jno].drive_home_prev = H[jno].drive_home;
         // index_enable is a HAL_IO pin: the encoder driver also writes it
         // (clears it on the index pulse). We do not own it, so we must not
         // clamp it every cycle; drive it only on our own edges and otherwise
@@ -832,6 +864,7 @@ static bool sync_partner(int joint_num, int jno)
     if (ABS(H[jno].home_sequence) != current_sequence)    {return 0;}
     if (ABS(H[joint_num].home_sequence) != current_sequence) {return 0;}
     if (H[jno].home_flags & HOME_ABSOLUTE_ENCODER)        {return 0;}
+    if (H[jno].home_flags & HOME_BY_DRIVE)                {return 0;}
     return 1;
 }
 
@@ -964,7 +997,10 @@ static int base_1joint_state_machine(int joint_num)
 
             // either we got here without an unlock needed, or the
             // unlock is now complete.
-            if (H[joint_num].home_search_vel == 0.0) {
+            if (H[joint_num].home_flags & HOME_BY_DRIVE) {
+                H[joint_num].home_state = HOME_DRIVE_START;
+                immediate_state = 1;
+            } else if (H[joint_num].home_search_vel == 0.0) {
                 if (H[joint_num].home_latch_vel == 0.0) {
                     /* both vels == 0 means home at current position */
                     H[joint_num].home_state = HOME_SET_SWITCH_POSITION;
@@ -1596,8 +1632,72 @@ static int base_1joint_state_machine(int joint_num)
             immediate_state = 1;
             break;
 
+        case HOME_DRIVE_START:
+            /* HOME_BY_DRIVE: the drive homes by its own method.  Motion
+               releases the joint meanwhile, so that it follows the drive
+               and nothing commands it. */
+            SetJointRelease(joint_num, 1);
+            H[joint_num].drive_release = 1;
+            H[joint_num].home_state = HOME_DRIVE_RELEASE_WAIT;
+            break;
+
+        case HOME_DRIVE_RELEASE_WAIT:
+            /* motion has read the request by now: released or refused
+               (and said why) */
+            if (GetJointRelease(joint_num) < 0) {
+                H[joint_num].home_state = HOME_ABORT;
+                immediate_state = 1;
+                break;
+            }
+            if (GetJointRelease(joint_num) == 0) {
+                break;
+            }
+            H[joint_num].drive_running = 0;
+            H[joint_num].drive_home = 1;
+            H[joint_num].home_state = HOME_DRIVE_WAIT;
+            break;
+
+        case HOME_DRIVE_WAIT:
+            /* drive-homed and drive-home-error count once the drive was
+               seen homing (drive-homing true, drive-homed false): a status
+               left from before, which a CiA 402 drive can still show when
+               it enters homing mode, does not count. */
+            if (H[joint_num].drive_homing && !H[joint_num].drive_homed) {
+                H[joint_num].drive_running = 1;
+            }
+            if (H[joint_num].drive_running && H[joint_num].drive_home_error) {
+                rtapi_print_msg(RTAPI_MSG_ERR, _("j%d the drive reports a homing error"),
+                                joint_num);
+                H[joint_num].home_state = HOME_ABORT;
+                immediate_state = 1;
+                break;
+            }
+            if (!H[joint_num].drive_running || !H[joint_num].drive_homed) {
+                break;
+            }
+            /* done: the joint is taken back where the drive stands */
+            H[joint_num].drive_home = 0;
+            SetJointRelease(joint_num, 0);
+            H[joint_num].drive_release = 0;
+            H[joint_num].home_state = HOME_DRIVE_TAKE_BACK_WAIT;
+            break;
+
+        case HOME_DRIVE_TAKE_BACK_WAIT:
+            if (GetJointRelease(joint_num) != 0) {
+                break;
+            }
+            /* where the drive stands is HOME_OFFSET */
+            H[joint_num].home_state = HOME_SET_SWITCH_POSITION;
+            immediate_state = 1;
+            break;
+
         case HOME_ABORT:
             for(int i = 0; i < all_joints; i++) {
+                if (H[i].drive_release) {
+                    SetJointRelease(i, 0);
+                    H[i].drive_release = 0;
+                }
+                H[i].drive_home = 0;
                 H[i].homing = 0;
                 H[i].homed = 0;
                 H[i].joint_in_sequence = 0;

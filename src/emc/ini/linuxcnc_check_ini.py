@@ -247,6 +247,7 @@ def check_bools():
                  "HOME_INDEX_NO_ENCODER_RESET",
                  "HOME_IGNORE_LIMITS",
                  "HOME_IS_SHARED",
+                 "HOME_BY_DRIVE",
                  "VOLATILE_HOME"
         ]
     for s, v in BOOLVARS:

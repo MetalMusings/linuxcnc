@@ -417,6 +417,15 @@ Note: Pins marked *(DEBUG)* serve as debugging aids and are subject to change or
 **joint.**_N_**.faulted** OUT BOOL *(DEBUG)*::
 **joint.**_N_**.free-pos-cmd** OUT REAL *(DEBUG)*::
   The "free planner" commanded position for this joint.
+**joint.**_N_**.drive-home** IO BOOL::
+  With HOME_BY_DRIVE: set TRUE when the joint's drive is to home by its own method, FALSE when it is done.
+  The drive may clear it when it has homed, as with index-enable.
+**joint.**_N_**.drive-home-error** IN BOOL::
+  With HOME_BY_DRIVE: TRUE makes the homing fail; it counts once the drive was seen homing.
+**joint.**_N_**.drive-homed** IN BOOL::
+  With HOME_BY_DRIVE: TRUE when the drive has homed; it counts once the drive was seen homing.
+**joint.**_N_**.drive-homing** IN BOOL::
+  With HOME_BY_DRIVE: TRUE while the drive homes.
 **joint.**_N_**.free-tp-enable** OUT BOOL *(DEBUG)*::
   TRUE when the "free planner" is enabled for this joint.
 **joint.**_N_**.free-vel-lim** OUT REAL *(DEBUG)*::
@@ -517,6 +526,7 @@ Something else moves it: a drive in a mode of its own (velocity, torque, its own
   Task then reads the interpreter's position again.
   In a program, wait for the take-back with a queue buster, such as M66: commands read before it are not run, and the program stops with an error.
 * **joint.**_N_**.released** is TRUE from the release until the joint is taken back.
+* Homing with HOME_BY_DRIVE releases the joint while its drive homes, and takes it back when the drive is done.
 
 The kinematics module says which axes belong to the joint: the axes that move it, and the axes it moves.
 Motion reads them again in every cycle, because they can depend on the position.
